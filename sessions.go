@@ -1,0 +1,184 @@
+package devflow
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"devflow/internal/policy"
+	"devflow/internal/roles"
+	"devflow/internal/trace"
+	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+)
+
+func openChild(ctx sdk.Context, role roles.Role, key scope, p policy.Profile, log *trace.Log, dir string, ref roles.Reference) (*child, error) {
+	provider, id, _ := strings.Cut(p.Model, "/")
+	model, err := ctx.ModelRegistry().Find(provider, id)
+	if err != nil {
+		return nil, err
+	}
+	if model == nil {
+		return nil, fmt.Errorf("PiG 找不到模型 %s", p.Model)
+	}
+	options := sdk.CreateAgentSessionOptions{
+		Cwd: key.cwd, Model: model, ThinkingLevel: p.Thinking, InMemory: dir == "",
+		Resources: sdk.ResourceOptions{NoExtensions: true, NoSkills: true, NoPromptTemplates: true, NoThemes: true},
+	}
+	if dir != "" {
+		mgr, err := sessionManager(ctx, key.cwd, dir, ref)
+		if err != nil {
+			return nil, err
+		}
+		options.SessionManager = &mgr
+	}
+	var factories []any
+	mcp := false
+	for _, name := range p.Tools {
+		switch name {
+		case "edit", "write", "bash":
+			definition, err := guardedTool(key.cwd, role, name)
+			if err != nil {
+				return nil, err
+			}
+			options.CustomTools = append(options.CustomTools, definition)
+			options.Tools = append(options.Tools, definition.Name)
+		case "codemode":
+			if role != roles.Developer {
+				query, err := queryTool(key.cwd, role, p.Tools)
+				if err != nil {
+					return nil, err
+				}
+				options.CustomTools = append(options.CustomTools, query)
+				options.Tools = append(options.Tools, query.Name)
+				continue
+			}
+			disable := false
+			factories = append(factories, sdk.CreateCodemodeExtension(sdk.CodemodeExtensionOptions{Models: &disable}))
+			options.Tools = append(options.Tools, name)
+		default:
+			if strings.HasPrefix(name, "mcp__") {
+				mcp = true
+			}
+			options.Tools = append(options.Tools, name)
+		}
+	}
+	if mcp {
+		factories = append(factories, sdk.CreateMcpExtension())
+	} else {
+		options.ExcludeTools = []string{"mcp__*", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"}
+	}
+	if len(options.Tools) == 0 {
+		options.NoTools = "all"
+	}
+	prompt := role.Instruction() + " 只能使用实际可用工具。不要重复读取仍可用且未变的证据。"
+	if !slices.Contains(p.Tools, "write") && !slices.Contains(p.Tools, "edit") {
+		prompt += " 无文件写入权限。"
+	}
+	if role == roles.Docs {
+		prompt += " 只处理文档，不执行项目命令。"
+	}
+	options.Resources.AppendSystemPrompt = []string{prompt}
+	if len(factories) > 0 {
+		loader, err := sdk.NewDefaultResourceLoader(ctx, sdk.DefaultResourceLoaderOptions{Cwd: key.cwd, NoExtensions: true, NoSkills: true, NoPromptTemplates: true, NoThemes: true, AppendSystemPrompt: []string{prompt}, ExtensionFactories: factories})
+		if err != nil {
+			return nil, err
+		}
+		if err := loader.Reload(nil); err != nil {
+			return nil, err
+		}
+		options.Resources = sdk.ResourceOptions{}
+		options.ResourceLoader = loader
+	}
+	s, err := ctx.CreateAgentSession(options)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			s.Dispose()
+		}
+	}()
+	if len(factories) > 0 {
+		if err := s.BindExtensions(); err != nil {
+			return nil, err
+		}
+	}
+	state, err := s.State()
+	if err != nil {
+		return nil, err
+	}
+	if state.Model["provider"] != provider || state.Model["id"] != id || ref.ID != "" && ref.ID != state.SessionID {
+		return nil, errors.New("子会话身份或模型不一致")
+	}
+	callable, err := s.GetCallableToolNames()
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range append(callable, state.ActiveTools...) {
+		if !slices.Contains(options.Tools, name) {
+			return nil, fmt.Errorf("子会话超出角色工具范围 %s", name)
+		}
+	}
+	for _, name := range options.Tools {
+		if !slices.Contains(state.ActiveTools, name) {
+			return nil, fmt.Errorf("PiG 未激活指定工具 %s", name)
+		}
+	}
+	ok = true
+	return &child{AgentSession: s, cwd: key.cwd, seen: make(reads), log: log, model: p.Model, thinking: state.ThinkingLevel, requested: p.Thinking, sessionID: state.SessionID, file: state.SessionFile}, nil
+}
+
+// Keep child transcripts out of the user's normal conversation list. Opening a
+// recorded file requires its original session ID, working directory and leaf.
+func sessionManager(ctx sdk.Context, cwd, dir string, ref roles.Reference) (sdk.SessionManager, error) {
+	var zero sdk.SessionManager
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return zero, err
+	}
+	if ref.File == "" {
+		if ref.ID != "" || ref.Key != "" {
+			return zero, errors.New("检查点缺少角色会话文件")
+		}
+		return sdk.SessionManagerCreate(ctx, cwd, &dir, nil)
+	}
+	if filepath.Base(ref.File) != ref.File || filepath.Ext(ref.File) != ".jsonl" || ref.ID == "" || ref.Leaf == "" {
+		return zero, errors.New("无效角色会话引用")
+	}
+	path := filepath.Join(dir, ref.File)
+	if st, err := os.Lstat(path); err != nil || !st.Mode().IsRegular() {
+		return zero, errors.New("原角色会话不可用")
+	}
+	mgr, err := sdk.SessionManagerOpen(ctx, path, &dir, nil)
+	if err != nil {
+		return zero, err
+	}
+	project, err := mgr.GetCwd()
+	if err != nil || project != cwd {
+		return zero, errors.New("历史项目不匹配")
+	}
+	id, err := mgr.GetSessionID()
+	if err != nil || id != ref.ID {
+		return zero, errors.New("历史会话身份不匹配")
+	}
+	leaf, err := mgr.GetLeafID()
+	if err != nil || leaf == nil || *leaf != ref.Leaf {
+		return zero, errors.New("角色会话分支已变化")
+	}
+	return mgr, nil
+}
+
+func (s *child) reference() (roles.Reference, error) {
+	mgr, err := s.SessionManager()
+	if err != nil {
+		return roles.Reference{}, err
+	}
+	leaf, err := mgr.GetLeafID()
+	if err != nil || leaf == nil || s.file == "" {
+		return roles.Reference{}, errors.New("未能核对角色会话持久化位置")
+	}
+	return roles.Reference{ID: s.sessionID, File: filepath.Base(s.file), Leaf: *leaf}, nil
+}

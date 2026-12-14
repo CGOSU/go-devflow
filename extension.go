@@ -1,138 +1,222 @@
-// Package devflow is a PiG extension. Only explicit /devflow commands dispatch work.
+// Package devflow is the PiG extension entry point. PiG owns model calls and transcripts.
 package devflow
 
 import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 
+	"devflow/internal/policy"
+	"devflow/internal/queue"
 	"devflow/internal/roles"
-	"devflow/internal/trace"
+	"devflow/internal/state"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
-const help = "/devflow <architect|developer-test|docs-commit> <任务> · /devflow share <公共信息> · /devflow status · /devflow reset"
+const help = `DevFlow · /devflow init | panel | list | status | reset | stop
+/devflow auto <任务> | architect <调查> | developer-test <开发> | docs-commit <文档>
+/devflow share <公共信息> | plan <目标> | queue <JSON 数组> | run | next
+/devflow resume <编号> | continue | retry --confirm-unknown | replan <新约束>`
 
-type scope struct{ parent, cwd, provider, model, thinking, tools string }
+type scope struct{ parent, cwd, provider, model, thinking, tools, config string }
 
 type controller struct {
+	gate    sync.Mutex
 	mu      sync.Mutex
+	cancel  context.CancelFunc
 	runtime string
 	scope   scope
 	flow    *roles.Workflow
+	work    *work
 }
 
 func Extension() *sdk.Extension {
 	e := sdk.New("devflow")
 	c := &controller{runtime: rand.Text()}
-	e.Command("devflow", "按角色复用只读会话和公共信息", c.command)
+	e.Command("devflow", "角色会话、任务编排和检查点", func(ctx sdk.Context, args string) error {
+		if err := c.command(ctx, args); err != nil {
+			ctx.Notify("DevFlow · "+err.Error(), "error")
+		}
+		return nil
+	})
 	for _, event := range []string{"session_start", "session_tree", "session_shutdown"} {
-		e.OnEvent(event, func(_ sdk.Context, _ map[string]any) (any, error) { c.reset(); return nil, nil })
+		e.OnEvent(event, func(ctx sdk.Context, _ map[string]any) (any, error) {
+			c.stop()
+			c.gate.Lock()
+			defer c.gate.Unlock()
+			c.reset()
+			ctx.ClearStatus("devflow")
+			return nil, nil
+		})
 	}
 	return e
 }
 
-func (c *controller) reset() {
+func (c *controller) stop() {
 	c.mu.Lock()
-	old := c.flow
-	c.flow = nil
-	c.mu.Unlock()
-	if old != nil {
-		old.Close()
+	defer c.mu.Unlock()
+	if c.cancel != nil {
+		c.cancel()
 	}
 }
 
-func (c *controller) workflow(key scope) (*roles.Workflow, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.flow == nil {
-		dir := os.Getenv("DEVFLOW_TRACE_DIR")
-		if !filepath.IsAbs(dir) {
-			dir = ""
-		}
-		c.scope = key
-		c.flow = roles.New(trace.New(dir, c.runtime))
-	} else if c.scope != key {
-		return nil, errors.New("父会话、模型或工具范围已变化，请先 /devflow reset")
+func (c *controller) reset() {
+	if c.flow != nil {
+		c.flow.Close()
 	}
-	return c.flow, nil
+	if c.work != nil {
+		c.work.release()
+	}
+	c.flow = nil
+	c.work = nil
+}
+
+func traceDir() string {
+	dir := os.Getenv("DEVFLOW_TRACE_DIR")
+	if filepath.IsAbs(dir) {
+		return dir
+	}
+	return ""
 }
 
 func (c *controller) command(ctx sdk.Context, args string) error {
 	action, body, _ := strings.Cut(strings.TrimSpace(args), " ")
 	body = strings.TrimSpace(body)
-	role := roles.Role(action)
-	switch action {
-	case "reset":
-		c.reset()
-		ctx.Notify("DevFlow 已清空角色会话和共享内容", "info")
+	if action == "stop" || action == "pause" {
+		c.stop()
+		ctx.Notify("已请求停止，进行中的任务需核对结果", "info")
 		return nil
-	case "status", "":
-		c.mu.Lock()
-		flow := c.flow
-		c.mu.Unlock()
+	}
+	if !c.gate.TryLock() {
+		return roles.ErrBusy
+	}
+	defer c.gate.Unlock()
+	if action == "panel" {
+		commands := []string{"status", "list"}
+		if c.work != nil {
+			switch c.work.record.Plan.Phase {
+			case queue.Paused, queue.Ready:
+				commands = append(commands, "next", "run")
+			case queue.Blocked:
+				commands = append(commands, "continue")
+			}
+		} else {
+			commands = append(commands, "init")
+		}
+		val, ok, err := ctx.Select("DevFlow · 工作流", commands)
+		if err != nil || !ok {
+			return err
+		}
+		action, _ = val.(string)
+		if !slices.Contains(commands, action) {
+			return errors.New("未识别的面板操作")
+		}
+	}
+	switch action {
+	case "", "status":
 		msg := help
-		if flow != nil {
-			msg = flow.Status() + "\n" + help
+		if c.work != nil {
+			msg = c.work.status() + "\n" + help
 		}
 		ctx.Notify(msg, "info")
 		return nil
-	case "share":
-	default:
-		if role.Instruction() == "" {
-			return errors.New(help)
+	case "reset":
+		if c.work != nil {
+			if err := c.work.retire(); err != nil {
+				return err
+			}
 		}
-	}
-	if body == "" {
-		return errors.New(help)
+		c.reset()
+		ctx.ClearStatus("devflow")
+		ctx.Notify("DevFlow 已清空当前工作流，旧检查点不再可恢复", "info")
+		return nil
 	}
 	trusted, err := ctx.IsProjectTrusted()
 	if err != nil {
 		return err
 	}
 	if !trusted {
-		return errors.New("DevFlow 仅在已信任的项目运行")
+		return errors.New("请先在 PiG 信任当前项目")
 	}
-	parent, err := ctx.GetSessionID()
-	if err != nil {
-		return err
-	}
-	info, err := ctx.GetModelInfo()
-	if err != nil {
-		return err
-	}
-	if info == nil || info.ID == "" || parent == "" {
-		return errors.New("请先选择 PiG 模型并打开会话")
-	}
-	level, err := ctx.GetThinkingLevel()
-	if err != nil {
-		return err
-	}
-	active, err := ctx.GetActiveTools()
-	if err != nil {
-		return err
-	}
-	allowed := readTools(active)
-	key := scope{parent, ctx.Cwd(), info.Provider, info.ID, level, strings.Join(allowed, ",")}
-	flow, err := c.workflow(key)
-	if err != nil {
-		return err
-	}
-	if action == "share" {
-		if err := flow.Share(body); err != nil {
+	if action == "list" {
+		store, err := state.Open(ctx.Cwd())
+		if err != nil {
 			return err
 		}
-		ctx.Notify("公共信息已追加，各角色将在下次执行时收到增量", "info")
+		rows, err := store.Recent()
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			rows = []string{"没有可用检查点"}
+		}
+		ctx.Notify(strings.Join(rows, "\n")+"\n/devflow resume <编号>", "info")
+		return nil
+	}
+	if action == "init" {
+		if c.work != nil {
+			return errors.New("初始化前请先结束当前工作流")
+		}
+		if err := policy.Init(ctx.Cwd()); err != nil {
+			return err
+		}
+		ctx.Notify("已创建 .devflow.json，开发和文档按配置开放文件写入，Shell 和提交须逐次确认", "info")
+		return nil
+	}
+	switch action {
+	case "resume", "continue", "retry", "run", "next", "plan", "queue", "replan", "auto", "share":
+	default:
+		if roles.Role(action).Instruction() == "" {
+			return errors.New(help)
+		}
+	}
+	if body == "" && action != "run" && action != "next" && action != "continue" {
+		return errors.New(help)
+	}
+	key, config, active, err := hostScope(ctx)
+	if err != nil {
+		return err
+	}
+	if action == "resume" && c.work != nil {
+		return errors.New("已有活动工作流，不能覆盖")
+	}
+	if c.work == nil {
+		id := ""
+		if action == "resume" {
+			id = body
+		}
+		w, err := newWork(ctx, key, config, active, c.runtime, id)
+		if err != nil {
+			return err
+		}
+		c.work = w
+		c.flow = w.flow
+		c.scope = key
+	} else if !c.matches(key) {
+		return errors.New("宿主范围或配置已变化，核对后使用 /devflow reset")
+	}
+	w := c.work
+	if action == "resume" {
+		ctx.SetStatus("devflow", w.badge())
+		ctx.Notify(w.status(), "info")
 		return nil
 	}
 	run, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	c.mu.Lock()
+	c.cancel = cancel
+	c.mu.Unlock()
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		c.cancel = nil
+		c.mu.Unlock()
+		ctx.SetStatus("devflow", w.badge())
+	}()
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -140,62 +224,126 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		case <-run.Done():
 		}
 	}()
-	answer, err := flow.Run(run, role, body, func(r roles.Role, log *trace.Log) (roles.Session, error) {
-		model, err := ctx.ModelRegistry().Find(key.provider, key.model)
+	return w.handle(run, ctx, action, body)
+}
+
+func hostScope(ctx sdk.Context) (scope, policy.Config, []string, error) {
+	k := scope{cwd: ctx.Cwd()}
+	config, err := policy.Load(k.cwd)
+	if err != nil {
+		return k, config, nil, err
+	}
+	k.config = config.Fingerprint()
+	if k.parent, err = ctx.GetSessionID(); err != nil {
+		return k, config, nil, err
+	}
+	info, err := ctx.GetModelInfo()
+	if err != nil {
+		return k, config, nil, err
+	}
+	if info == nil || info.ID == "" || k.parent == "" {
+		return k, config, nil, errors.New("请先选择 PiG 模型并打开会话")
+	}
+	k.provider, k.model = info.Provider, info.ID
+	if k.thinking, err = ctx.GetThinkingLevel(); err != nil {
+		return k, config, nil, err
+	}
+	tools, err := ctx.GetActiveTools()
+	if err != nil {
+		return k, config, nil, err
+	}
+	active := slices.Clone(tools)
+	slices.Sort(active)
+	k.tools = strings.Join(active, ",")
+	return k, config, active, nil
+}
+
+func (w *work) handle(run context.Context, ctx sdk.Context, action, body string) error {
+	if w.broken {
+		return errors.New("检查点异常，已停止。请重新打开项目核对持久状态")
+	}
+	plan := &w.record.Plan
+	switch action {
+	case "share":
+		if plan.Current() != nil && plan.Current().Check != "" {
+			if err := w.flow.CheckSpace(len(body) + handoffBudget*(len(plan.Tasks)-plan.Index)); err != nil {
+				return err
+			}
+		}
+		if err := w.flow.Share(body); err != nil {
+			return err
+		}
+		if err := w.save(ctx); err != nil {
+			return err
+		}
+		ctx.Notify("公共信息已追加，各角色将收到增量", "info")
+		return nil
+	case "run", "next":
+		if plan.Phase == queue.Paused {
+			if err := plan.Continue(false); err != nil {
+				return err
+			}
+		}
+		if plan.Phase != queue.Ready {
+			return errors.New("没有就绪任务，请查看 status")
+		}
+	case "continue", "retry":
+		unknown := plan.Phase == queue.Unknown
+		if action == "retry" && (!unknown || body != "--confirm-unknown") {
+			return errors.New("仅未知结果使用 retry --confirm-unknown")
+		}
+		if err := plan.Continue(unknown && action == "retry"); err != nil {
+			return err
+		}
+		if unknown {
+			w.forget(plan.Current().Role)
+		}
+	case "plan", "replan", "queue":
+		if plan.Current() != nil && (action != "replan" || plan.Phase == queue.Unknown) {
+			return errors.New("当前队列尚未完成，请先处理或核对未知结果")
+		}
+		if action == "queue" {
+			proposed, err := queue.Decode("", body)
+			if err != nil {
+				return err
+			}
+			if err := w.flow.CheckSpace(handoffBudget * len(proposed.Tasks)); err != nil {
+				return err
+			}
+			*plan = proposed
+		} else {
+			if err := w.propose(run, ctx, body); err != nil {
+				// Even a rejected proposal may have advanced the architect transcript.
+				if saveErr := w.save(ctx); saveErr != nil {
+					return saveErr
+				}
+				return err
+			}
+		}
+		if err := w.save(ctx); err != nil {
+			return err
+		}
+		ctx.Notify(plan.Display()+"\n核对后使用 /devflow run 或 next", "info")
+		return nil
+	default:
+		if plan.Current() != nil {
+			return errors.New("当前工作流尚未完成，请查看 status")
+		}
+		role := roles.Role(action)
+		if action == "auto" {
+			role = queue.Route(body)
+		}
+		one, err := queue.New("", []queue.Step{{Role: role, Task: body}})
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if model == nil {
-			return nil, errors.New("当前模型不可用")
-		}
-		return openChild(ctx, r, key, model, allowed, log)
-	})
-	if err != nil {
-		return err
+		*plan = one
 	}
-	ctx.Notify(fmt.Sprintf("[%s] %s", role, answer), "info")
-	return nil
+	answer, err := w.execute(run, ctx, action == "next")
+	if answer != "" {
+		ctx.Notify(answer, "info")
+	}
+	return err
 }
 
-func readTools(active []string) []string {
-	tools := []string{}
-	for _, name := range []string{"read", "grep", "find", "ls"} {
-		if slices.Contains(active, name) {
-			tools = append(tools, name)
-		}
-	}
-	return tools
-}
-
-func openChild(ctx sdk.Context, role roles.Role, key scope, model map[string]any, tools []string, log *trace.Log) (roles.Session, error) {
-	options := sdk.CreateAgentSessionOptions{
-		Cwd: key.cwd, Model: model, ThinkingLevel: key.thinking, InMemory: true,
-		Tools: tools, ExcludeTools: []string{"mcp__*", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"},
-		Resources: sdk.ResourceOptions{NoExtensions: true, NoSkills: true, NoPromptTemplates: true, NoThemes: true,
-			AppendSystemPrompt: []string{role.Instruction() + " 当前是只读试验，不能修改文件或执行命令。"}},
-	}
-	if len(tools) == 0 {
-		options.NoTools = "all"
-		options.Tools = nil
-	}
-	s, err := ctx.CreateAgentSession(options)
-	if err != nil {
-		return nil, err
-	}
-	state, err := s.State()
-	if err != nil {
-		s.Dispose()
-		return nil, err
-	}
-	if state.Model["provider"] != key.provider || state.Model["id"] != key.model {
-		s.Dispose()
-		return nil, errors.New("子会话模型与父会话不一致")
-	}
-	for _, name := range state.ActiveTools {
-		if !slices.Contains(tools, name) {
-			s.Dispose()
-			return nil, errors.New("子会话超出只读工具范围")
-		}
-	}
-	return &child{AgentSession: s, log: log, model: key.provider + "/" + key.model, thinking: state.ThinkingLevel}, nil
-}
+func (c *controller) matches(key scope) bool { return c.flow != nil && c.scope == key }

@@ -25,9 +25,9 @@ func (r Role) Instruction() string {
 	case Architect:
 		return "你是架构师，负责调查、规划和审阅。"
 	case Developer:
-		return "你是开发测试角色，负责实现分析、补丁建议和验证设计。"
+		return "你是开发测试角色，负责实现与验证，报告实际执行结果。"
 	case Docs:
-		return "你是文档提交角色，负责整理文档和拟定提交说明。"
+		return "你是文档提交角色，负责文档与经批准的 Git 收尾，不改源码。"
 	}
 	return ""
 }
@@ -37,6 +37,7 @@ type Session interface {
 	Prompt(context.Context, string, func(trace.Event)) (string, error)
 	Dispose()
 }
+
 type Open func(Role, *trace.Log) (Session, error)
 type slot struct {
 	session Session
@@ -49,7 +50,7 @@ const MaxSharedBytes = 64 << 10
 var (
 	ErrBusy    = errors.New("已有任务执行中")
 	ErrClosed  = errors.New("工作流已结束")
-	ErrUnknown = errors.New("上次执行未确认，先用 /devflow reset 清理会话，避免自动重放")
+	ErrUnknown = errors.New("上次执行结果未知，请先核对副作用")
 )
 
 type Workflow struct {
@@ -82,7 +83,7 @@ func (w *Workflow) Status() string {
 	case w.active != nil:
 		state = "执行中"
 	case w.unknown:
-		state = "结果未确认，需 reset"
+		state = "结果未确认，核对后使用 /devflow retry --confirm-unknown 或 reset"
 	}
 	return fmt.Sprintf("DevFlow · %s · 已派发 %d 次 · 共享 %d 条\n%s\n日志 %s", state, w.tasks, len(w.shared), strings.Join(parts, "\n"), w.log.Status())
 }
@@ -99,7 +100,19 @@ func (w *Workflow) ready() error {
 	return nil
 }
 
-func (w *Workflow) Share(text string) error {
+func (w *Workflow) Share(text string) error { return w.ShareFrom("", text) }
+
+// Reserve space for the bounded completion summaries of queued tasks.
+func (w *Workflow) CheckSpace(extra int) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if extra > MaxSharedBytes-w.sharedBytes {
+		return errors.New("公共上下文空间不足，请缩小计划或新开工作流")
+	}
+	return nil
+}
+
+func (w *Workflow) ShareFrom(author Role, text string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.ready(); err != nil {
@@ -113,6 +126,9 @@ func (w *Workflow) Share(text string) error {
 	w.shared = append(w.shared, text)
 	w.sharedBytes += len(text)
 	after := len(w.shared)
+	if own := w.sessions[author]; own != nil && own.cursor == before {
+		own.cursor = after
+	}
 	w.log.Write(trace.Event{Event: "handoff.shared", From: &before, To: &after})
 	return nil
 }
@@ -140,7 +156,11 @@ func (w *Workflow) Run(ctx context.Context, role Role, task string, open Open) (
 		current = &slot{key: fmt.Sprintf("s%d", w.tasks)}
 	}
 	from, to := current.cursor, len(w.shared)
+	sharedBytes := 0
 	if from < to {
+		for _, delta := range w.shared[from:to] {
+			sharedBytes += len(delta)
+		}
 		task = "以下为本次新增的公共上下文：\n" + strings.Join(w.shared[from:to], "\n") + "\n\n当前任务：\n" + task
 	}
 	w.mu.Unlock()
@@ -162,15 +182,15 @@ func (w *Workflow) Run(ctx context.Context, role Role, task string, open Open) (
 		e.SessionKey = current.key
 		w.log.Write(e)
 	}
-	emit(trace.Event{Event: "role.handoff_dispatched", Reused: &reused, From: &from, To: &to})
-	if !reused {
+	emit(trace.Event{Event: "role.handoff_dispatched", SharedBytes: sharedBytes, Reused: &reused, From: &from, To: &to})
+	if current.session == nil {
 		s, err := open(role, w.log)
 		if err != nil {
 			emit(trace.Event{Event: "role.handoff_rejected", Status: "open_failed"})
 			return "", err
 		}
-		current.session = s
 		w.mu.Lock()
+		current.session = s
 		w.sessions[role] = current
 		w.mu.Unlock()
 	}
@@ -220,7 +240,9 @@ func (w *Workflow) Close() {
 
 func (w *Workflow) dispose() {
 	for _, s := range w.sessions {
-		s.session.Dispose()
+		if s.session != nil {
+			s.session.Dispose()
+		}
 	}
 	w.log.Write(trace.Event{Event: "workflow.closed"})
 }

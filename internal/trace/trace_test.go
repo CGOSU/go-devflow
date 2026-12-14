@@ -32,6 +32,7 @@ func TestTraceRotationAndFailure(t *testing.T) {
 		t.Fatal("missing file should disable the log")
 	}
 }
+
 func TestReadObservationDoesNotPersistInput(t *testing.T) {
 	log := New(t.TempDir(), "test")
 	input := map[string]any{"path": "sensitive-path"}
@@ -50,6 +51,7 @@ func TestReadObservationDoesNotPersistInput(t *testing.T) {
 		t.Fatal("unexpected log contents", err)
 	}
 }
+
 func TestLogUnavailable(t *testing.T) {
 	disabled := New("", "test")
 	disabled.Write(Event{})

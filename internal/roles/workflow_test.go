@@ -22,7 +22,9 @@ func (s *fakeSession) Prompt(ctx context.Context, task string, _ func(trace.Even
 	}
 	return "answer", nil
 }
+
 func (s *fakeSession) Dispose() { s.disposed++ }
+
 func fixture(t *testing.T) *Workflow {
 	w := New(trace.New("", "test"))
 	t.Cleanup(w.Close)

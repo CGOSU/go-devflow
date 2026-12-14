@@ -1,0 +1,304 @@
+package devflow
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"devflow/internal/policy"
+	"devflow/internal/queue"
+	"devflow/internal/roles"
+	"devflow/internal/state"
+	"devflow/internal/trace"
+	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+)
+
+// A handoff includes the 1536-byte result plus a short role and step label.
+const handoffBudget = 1600
+
+type work struct {
+	key      scope
+	config   policy.Config
+	active   []string
+	record   state.Record
+	store    state.Store
+	release  func()
+	dir      string
+	flow     *roles.Workflow
+	log      *trace.Log
+	children map[roles.Role]*child
+	broken   bool
+}
+
+func newWork(ctx sdk.Context, k scope, c policy.Config, active []string, runtime, resume string) (*work, error) {
+	w := &work{key: k, config: c, active: active, children: map[roles.Role]*child{}, release: func() {}}
+	signature := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{k.provider, k.model, k.thinking, k.tools, k.config}, "\x00"))))
+	w.record = state.Record{ID: state.ID(), Project: k.cwd, Parent: k.parent, Scope: signature}
+	if !c.Persist && resume != "" {
+		return nil, errors.New("当前项目未启用检查点")
+	}
+	if c.Persist {
+		store, err := state.Open(k.cwd)
+		if err != nil {
+			return nil, err
+		}
+		w.store = store
+		if resume != "" {
+			w.record.ID = resume
+		}
+		w.release, err = store.Claim(w.record.ID)
+		if err != nil {
+			return nil, err
+		}
+		ok := false
+		defer func() {
+			if !ok {
+				w.release()
+			}
+		}()
+		if resume != "" {
+			r, err := store.Load(resume)
+			if err != nil {
+				return nil, err
+			}
+			if r.Closed || r.Project != k.cwd || r.Scope != signature {
+				return nil, errors.New("检查点已关闭，或项目、权限、模型与原记录不一致")
+			}
+			if r.Parent != k.parent {
+				if err := confirm(ctx, "跨会话恢复工作流？", "将载入原任务与公共信息，不会自动执行。编号 "+resume); err != nil {
+					return nil, err
+				}
+				r.Parent = k.parent
+				r.Leaf = ""
+			} else if r.Leaf != "" {
+				branch, err := ctx.GetBranch()
+				if err != nil {
+					return nil, err
+				}
+				found := false
+				for _, entry := range branch {
+					if entry.ID == r.Leaf {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return nil, errors.New("父会话分支不匹配")
+				}
+			}
+			if r.Plan.Phase == queue.Running {
+				r.Plan.Phase = queue.Unknown
+			}
+			w.record = r
+		}
+		w.dir = filepath.Join(store.Dir, w.record.ID)
+		ok = true
+	}
+	w.log = trace.ForWorkflow(traceDir(), runtime, w.record.ID)
+	flow, err := roles.Restore(w.log, w.record.Snapshot)
+	if err != nil {
+		w.release()
+		return nil, err
+	}
+	w.flow = flow
+	w.log.Write(trace.Event{Event: "workflow.open", Profile: signature})
+	if resume != "" {
+		if err = w.save(ctx); err != nil {
+			w.release()
+			return nil, err
+		}
+		w.log.Write(trace.Event{Event: "workflow.restored", Status: string(w.record.Plan.Phase)})
+	}
+	return w, nil
+}
+
+func (w *work) badge() string {
+	p := w.record.Plan
+	return fmt.Sprintf("DevFlow %s · %d/%d · %s", p.Phase, p.Index, len(p.Tasks), w.record.ID[:8])
+}
+
+func (w *work) status() string {
+	id := "内存模式"
+	if w.config.Persist {
+		id = "恢复编号 " + w.record.ID
+	}
+	return w.flow.Status() + "\n" + id + "\n" + w.record.Plan.Display()
+}
+
+func (w *work) save(ctx sdk.Context) error {
+	snap := w.flow.Snapshot()
+	if !w.config.Persist {
+		w.record.Snapshot = snap
+		return nil
+	}
+	for r, ref := range snap.Slots {
+		prev := w.record.Snapshot.Slots[r]
+		ref.ID, ref.File, ref.Leaf = prev.ID, prev.File, prev.Leaf
+		snap.Slots[r] = ref
+	}
+	w.record.Snapshot = snap
+	leaf, err := ctx.GetLeafID()
+	if err == nil {
+		if leaf != nil {
+			w.record.Leaf = *leaf
+		}
+		err = w.store.Save(&w.record)
+	}
+	if err != nil {
+		w.broken = true
+		w.log.Write(trace.Event{Event: "checkpoint.failed"})
+		return fmt.Errorf("检查点失败，停止派发: %w", err)
+	}
+	w.log.Write(trace.Event{Event: "checkpoint.saved", Status: string(w.record.Plan.Phase), Step: min(w.record.Plan.Index+1, len(w.record.Plan.Tasks))})
+	return nil
+}
+
+func (w *work) retire() error {
+	if !w.config.Persist || w.broken {
+		return nil
+	}
+	w.record.Closed = true
+	return w.store.Save(&w.record)
+}
+
+func (w *work) forget(r roles.Role) {
+	w.flow.Forget(r)
+	delete(w.children, r)
+	delete(w.record.Snapshot.Slots, r)
+}
+
+func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text string) (string, error) {
+	p := w.config.Resolve(r, w.active, w.key.provider, w.key.model, w.key.thinking)
+	p.Thinking = policy.Effort(r, p.Thinking, text)
+	if s := w.children[r]; s != nil && s.requested != p.Thinking {
+		if err := s.SetThinkingLevel(p.Thinking); err != nil {
+			return "", err
+		}
+		st, err := s.State()
+		if err != nil {
+			return "", err
+		}
+		s.thinking, s.requested = st.ThinkingLevel, p.Thinking
+	}
+	ctx.SetStatus("devflow", w.badge()+" · "+string(r)+" · "+p.Model)
+	answer, err := w.flow.Run(run, r, text, func(role roles.Role, log *trace.Log) (roles.Session, error) {
+		session, err := openChild(ctx, role, w.key, p, log, w.dir, w.record.Snapshot.Slots[role])
+		if err != nil {
+			return nil, err
+		}
+		w.children[role] = session
+		return session, nil
+	})
+	if err == nil && w.config.Persist {
+		ref, err := w.children[r].reference()
+		if err != nil {
+			return "", err
+		}
+		if w.record.Snapshot.Slots == nil {
+			w.record.Snapshot.Slots = map[roles.Role]roles.Reference{}
+		}
+		w.record.Snapshot.Slots[r] = ref
+	}
+	return answer, err
+}
+
+// Plan creation cannot mutate files. A failed replan leaves the current queue intact.
+func (w *work) propose(run context.Context, ctx sdk.Context, goal string) error {
+	old := w.record.Plan
+	prompt := `请只返回扁平的 JSON 任务数组，按依赖顺序，不要额外文字。每项格式 {"role":"developer-test","task":"目标与范围","check":"可验证的验收条件"}。仅独立文档收尾使用 docs-commit。每项描述最多 1536 字节，须能通过工具核实。用可选字段 require 指定必须成功的工具回执数组，read 为读取，change 为写或改文件，shell 为开发命令，commit 为文档提交。不要擅自安排提交。不要拆分同一交付的实现和测试。目标：
+` + goal
+	if old.Current() != nil {
+		prompt += "\n根据已有进度只重排未完成部分：\n" + old.Display()
+	}
+	answer, err := w.dispatch(run, ctx, roles.Architect, prompt)
+	if err != nil {
+		w.forget(roles.Architect)
+		return err
+	}
+	plan, err := queue.Decode(goal, answer)
+	if err != nil {
+		return err
+	}
+	if old.Current() != nil {
+		if old.Index+len(plan.Tasks) > 32 {
+			return errors.New("重排后总任务数不可超过 32")
+		}
+		plan.Tasks = append(old.Tasks[:old.Index:old.Index], plan.Tasks...)
+		plan.Index = old.Index
+	}
+	if err := w.flow.CheckSpace(handoffBudget * (len(plan.Tasks) - plan.Index)); err != nil {
+		return err
+	}
+	w.record.Plan = plan
+	return nil
+}
+
+func (w *work) execute(run context.Context, ctx sdk.Context, single bool) (string, error) {
+	p := &w.record.Plan
+	for p.Current() != nil {
+		if run.Err() != nil {
+			p.Phase = queue.Paused
+			if err := w.save(ctx); err != nil {
+				return "", err
+			}
+			return p.Display(), run.Err()
+		}
+		key, _, _, err := hostScope(ctx)
+		if err != nil {
+			return "", err
+		}
+		if key != w.key {
+			return "", errors.New("派发前发现模型或权限发生改变")
+		}
+		if err := p.Begin(); err != nil {
+			return "", err
+		}
+		task := p.Current()
+		if err := w.save(ctx); err != nil {
+			return "", err
+		}
+		step := p.Index + 1
+		w.log.Write(trace.Event{Event: "step.start", Role: string(task.Role), Step: step, Attempt: task.Attempt})
+		prompt := task.Task
+		if task.Check != "" {
+			prompt += "\n验收条件：" + task.Check + "；本步要求的工具回执：" + strings.Join(task.Require, ",") + `。先使用工具执行和核实。最后只输出 JSON {"status":"complete","summary":"可跨角色共享的结果、变更及验证摘要"}。验收未通过或缺少授权时 status 用 blocked。禁止输出敏感信息。`
+		}
+		answer, err := w.dispatch(run, ctx, task.Role, prompt)
+		if err != nil {
+			p.Phase = queue.Unknown
+		} else {
+			session := w.children[task.Role]
+			evidence := session.evidence
+			if session.failedTool && task.Check != "" {
+				evidence = nil
+			}
+			err = p.Finish(answer, evidence)
+			if err == nil && task.Check != "" && task.Summary != "" {
+				if err = w.flow.ShareFrom(task.Role, fmt.Sprintf("任务 %d (%s) 已完成：%s", step, task.Role, task.Summary)); err != nil {
+					w.broken = true
+					return "", err
+				}
+			}
+			if single && p.Phase == queue.Ready {
+				p.Phase = queue.Paused
+			}
+		}
+		w.log.Write(trace.Event{Event: "step.end", Step: step, Role: string(task.Role), Attempt: task.Attempt, Status: string(p.Phase)})
+		if saveErr := w.save(ctx); saveErr != nil {
+			return "", saveErr
+		}
+		if err != nil {
+			return "", fmt.Errorf("步骤 %d 状态 %s: %w", step, p.Phase, err)
+		}
+		if task.Check == "" {
+			return fmt.Sprintf("[%s] %s", task.Role, answer), nil
+		}
+		if single {
+			break
+		}
+	}
+	return p.Display(), nil
+}

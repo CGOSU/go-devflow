@@ -1,69 +1,107 @@
 # DevFlow
 
-PiG 的 Go 扩展，当前是**手动派发、只读、内存会话**的第一版。PiG 负责模型、工具执行和历史。DevFlow 只选择角色会话、追加明确共享的内容并记录可选的关键事件。
+DevFlow 是 PiG 的 Go 扩展。每个工作流按角色复用三个 PiG 子会话，任务按顺序执行。PiG 管理模型、历史、工具、压缩和交互。DevFlow 管理角色权限、公共上下文增量、任务验收、检查点和可选事件记录。普通聊天仍使用主会话。
 
-已验证 PiG 0.9.0（上游 Pi 1.7.0，构建 `3a5a35a`）和 Go 1.27.4。Go 模块要求 1.26 及以上。该版 PiG 使用 `github.com/MichaelKinsy/PiG/extensions/sdk`，升级宿主时须核对 SDK 模块路径和实际注册结果。
+## 快速开始
 
-## 启动
-
-先在 PiG 配置模型。从需要调查的可信项目目录运行，`-e` 仅为本次进程加载扩展。将路径换成实际检出目录。
+从可信项目目录启动独立发行版。下面的命令显式启用 PiG 内置 CodeMode 和常用工具。把可执行文件路径换成本机路径。
 
 ```sh
-pig -e /Users/cgosu/code/Go/devflow
+/Users/cgosu/code/Go/devflow/dist/devflow -e builtin:codemode --tools read,grep,find,ls,edit,write,bash,codemode
 ```
 
-本机 PiG 安装在 mise 管理的 Node 24.23.0 下。若当前目录的 `pig` shim 未激活，可直接执行：
+也可以用 PiG 0.9.0 从源码加载，首次编译需要 Go 1.27 和模块依赖。
 
 ```sh
-mise exec node@24.23.0 -- pig -e /Users/cgosu/code/Go/devflow
+pig -e /Users/cgosu/code/Go/devflow -e builtin:codemode --tools read,grep,find,ls,edit,write,bash,codemode
 ```
 
-在 PiG 内逐行执行以下示例。向角色派发任务会使用已选模型，可能产生费用。
+在宿主里选好模型并确认项目信任。模型调用可能产生费用。首次使用建议在临时项目体验以下流程。已有 `.devflow.json` 时先核对文件并跳过第一行。
 
 ```text
-/devflow share 本轮只调查当前项目的启动流程
-/devflow developer-test 找出入口文件和应用初始化顺序
-/devflow docs-commit 根据公共目标拟一份文档大纲
-/devflow share 文档只面向首次接手的维护者
-/devflow developer-test 结合之前读到的入口，列出两个容易忽略的启动条件
+/devflow init
+/devflow share 保持现有命令行参数兼容
+/devflow plan 修复空输入时的报错，补回归测试和使用说明
+/devflow next
 /devflow status
-/devflow reset
+/devflow run
 ```
 
-- `architect`、`developer-test`、`docs-commit` 各自按需创建一个 PiG 子会话。命令直接交给指定角色，结果通过宿主通知显示。普通聊天仍走 PiG 主会话。
-- `share` 只追加明确输入的公共信息，各角色下次执行时收到尚未消费的部分。整个工作流的公共文本上限为 64 KiB。角色回复不会自动共享。
-- 三个角色均只开放父会话已启用的 `read`、`grep`、`find`、`ls`。禁用子会话扩展发现和 MCP 工具。只读范围只约束这些子会话，主会话权限不变。读取工具仍受当前用户的文件访问权限支配。
-- 一次只派发一个任务。模型、推理级别、父会话或可用查询工具变化后需要重置。结果未知时停止后续派发，核对后可用 `reset` 放弃旧上下文，不自动重放。
-- `reset`、会话切换、树导航、扩展重载或退出会清空内存状态。首版未实现跨进程恢复、自动规划、写入和验收。请勿使用共享扩展进程的多客户端模式。
+`plan` 只调用架构师生成计划。查看任务、验收条件和回执要求后，用 `next` 执行一步或用 `run` 跑完剩余任务。已暂停的队列也可直接使用这两个命令。
 
-## 给 AI 读取的埋点
+## 角色和工具
 
-默认关闭。显式给出本机绝对目录，仅在受信任的项目派发或共享时创建日志。运行 `/devflow status` 查看当前文件或停录状态。
+没有项目配置时仅允许读取和内存会话。`init` 在当前目录独占创建版本 1 的 `.devflow.json`，启用持久化、自动推理等级和下表中的工具。实际权限取角色允许范围、配置和 PiG 已启用工具的交集。已有配置在可信项目里会自动生效。
 
-```sh
-DEVFLOW_TRACE_DIR="$HOME/.local/state/devflow" mise exec node@24.23.0 -- pig -e /Users/cgosu/code/Go/devflow
+| 角色 | 初始化后的权限 |
+| --- | --- |
+| `architect` | 调查、规划、审阅。只允许 read、grep、find、ls 和受限的 architect_codemode |
+| `developer-test` | 开发与验证。可读、编辑、写文件，使用 PiG CodeMode，每条 Shell 命令须确认 |
+| `docs-commit` | 文档与提交。可读，使用只读脚本，只写 md、mdx、rst、txt、adoc。bash 权限在此角色只提供逐次确认的指定文档提交 |
+
+- 配置的 `roles.<角色>.tools` 使用宿主工具名。写入工具在子会话内显示为 `flow_edit` 和 `flow_write`。只允许项目内普通文件，拒绝隐藏路径、符号链接、多重硬链接和 AGENTS.md、CLAUDE.md。文档提交使用 Git 的显式路径和 `--only`，提交前请核对这些文件里已有的改动。
+- 架构和文档脚本仅暴露已授权的本地查询工具。单次脚本限制为 60 秒、64 MiB、256 次查询、8 KiB 文本输出。开发角色可在 tools 中逐项加入宿主已启用的 `mcp__server__tool`。默认不启用 MCP。
+- 工具限制用于可信项目内的职责分工。读取工具有本机用户的读取权限。批准 Shell、Git 钩子或外部 MCP 工具可能影响项目目录以外的数据。主会话权限不受子会话配置限制。
+- 顶层 `model` 可统一指定 `provider/model`，优先于角色的 `model`，都省略时沿用宿主模型。角色的 `thinking` 可选 off、minimal、low、medium、high、xhigh、auto，省略时继承宿主。auto 按角色和任务特征选择，实际等级以 PiG 支持为准。
+- 配置、父会话、模型、推理等级或启用的工具变更后，旧权限范围内的工作流不能直接继续。请勿在多个客户端之间共享同一个扩展实例。
+
+## 任务和交接
+
+| 命令 | 行为 |
+| --- | --- |
+| `/devflow auto <任务>` | 根据任务开头的关键词本地选角，默认开发，不额外调用分类模型 |
+| `/devflow architect <任务>` 等 | 直接指定三个角色之一。单次任务返回原答复，不自动向其他角色转发 |
+| `/devflow share <信息>` | 追加公共约束。每个角色下次仅收到未消费的部分 |
+| `/devflow plan <目标>`、`replan <约束>` | 生成队列，或保留已完成步骤并重排后续任务 |
+| `/devflow queue <JSON 数组>` | 手工录入计划，省去规划模型调用 |
+| `/devflow panel`、`status` | 菜单和当前进度、角色游标、恢复编号、日志位置 |
+| `/devflow stop` 或 `pause` | 请求取消，已发生的操作不会回滚 |
+| `/devflow continue` | 继续暂停的队列，或重新尝试阻塞步骤。先核对已产生的副作用 |
+| `/devflow list`、`resume <完整编号>` | 列出最近 12 个可用检查点，或恢复一个工作流。恢复本身不派发任务 |
+| `/devflow retry --confirm-unknown` | 核对未知结果后，清除受影响角色的旧会话并显式重试，随后继续队列 |
+| `/devflow reset` | 关闭当前工作流并释放会话，正常关闭的检查点不可再恢复，磁盘记录保留 |
+
+手工队列示例可直接粘贴到 PiG。
+
+```text
+/devflow queue [{"role":"developer-test","task":"修复空输入并补测试","check":"相关测试通过","require":["change","shell"]},{"role":"docs-commit","task":"在 README 补充空输入示例","check":"示例与实际行为一致","require":["change"]}]
 ```
 
-每个工作流一个 JSONL 文件，按 `seq` 追加，单文件 2 MiB，保留一份 `.1` 轮转文件。不同工作流的旧文件需自行清理。文件只记录结构化事实，日志写入失败不影响角色派发。没有自动分析或向模型注入日志的步骤。
+计划最多 32 步，每步须有验收条件。只有执行者返回 complete、非空摘要、至少一次成功工具调用、无工具错误且满足指定回执时才推进。可要求 read、change、shell、commit。回执证明某类工具成功执行，业务正确性仍依赖测试和审阅。单次手动任务不经过计划验收。
 
-- `workflowId` 确定范围。按 `sessionKey` 查同角色的多次任务，按 `taskId`、`handoffId` 查一次派发和接收。`sessionReused` 和两个游标显示是否复用及公共增量范围。
-- `turn.start` 和 `assistant.end` 使用任务内的 `requestId` 关联一次宿主回合。它不能区分底层网络重试。用量取自 PiG 助手事件，不推断服务端缓存命中原因。
-- `tool.start`、`tool.end` 用任务内调用编号关联。原生 read 的 `fileKey` 和 `textKey` 分别对应请求路径和单段返回文本的工作流内带密钥指纹。请求行段不等于实际行段，返回文本相同也不能证明整个文件未变。
-- `task.prompt_end` 表示提示执行的结果，`answered` 仅说明收到了助手答复。日志不记录原始路径、消息、工具参数正文、返回正文或密钥。模型标识和运行元数据仍可能敏感。
+完成的计划步骤自动共享最多 1536 字节的摘要，来源角色跳过自己的摘要。公共内容累计上限 64 KiB，接收计划时预留交接空间。同角色复用历史但仍可能按需重读文件。进程内每个角色最多跟踪 64 个原生 read 路径的大小和修改时间，变化时追加提醒。此检查无法发现保持大小和时间戳不变的内容替换，重启后不保留文件索引。
 
-例如从同一工作流的日志中读取一次任务：
+## 持久化和事件
+
+`persist: true` 时，工作流在派发前写检查点，PiG 管理角色历史。macOS 默认目录为 `~/Library/Application Support/devflow/state`，可用绝对路径 `DEVFLOW_STATE_DIR` 覆盖。记录按项目区分，包含任务、公共文本和子会话原文，应按敏感数据保护。主会话的 `--no-session` 不关闭单独启用的 DevFlow 持久化。
+
+退出后在相同项目和权限配置下用 `list`、`resume` 找回工作流。跨父会话需要确认。已有实例持锁时拒绝并发恢复。发生断线、取消或进程中断时，未确认的执行标为 unknown，不会自动重放。先核对工作树、测试或外部系统，再决定是否重试。
+
+结构化埋点默认关闭。启动前设置本机绝对目录。
 
 ```sh
-jq -c 'select(.taskId == "t3")' "$LOG_FILE"
+export DEVFLOW_TRACE_DIR="$HOME/.local/state/devflow/traces"
 ```
 
-## 验证
+每次运行按工作流写 JSONL，2 MiB 轮转并保留一份 .1。日志失败不阻断任务。无需分析服务，DevFlow 不会把日志注入提示词。
+
+- 用 workflowId 跨恢复关联工作流，用 runtimeId 和 seq 确定一次运行内的顺序。step、attempt、taskId、handoffId 将队列和角色交接关联起来。
+- sessionKey、sessionReused、fromCursor、toCursor 表示会话和增量范围。context.stale_read 标记文件过期提示。原生 read 的 fileKey、textKey 是单份运行日志内的带密钥指纹。不会为计算指纹重新读文件。
+- turn.start 和 assistant.end 通过任务内 requestId 关联。首段文字延迟、工具耗时、上下文用量、重试与压缩事件用于定位开销。usage 按 PiG 报告记录 input、output、cacheRead、cacheWrite，不能据此直接判定缓存未命中的原因。
+- 不记录消息、路径、命令、工具参数或结果正文。模型名、工具名和运行元数据仍可能敏感。事件文件和检查点分开管理，旧文件需自行清理。
+
+## 构建与验证
+
+本机已验证 macOS arm64、Go 1.27.4、PiG 0.9.0 和对应 SDK。构建使用 PiG Piglet 的 fused 模式，将 Go 扩展编进宿主。运行该扩展无需 Node，另行启用的外部插件或项目命令可能有自己的依赖。
 
 ```sh
+export PIG_BIN="$(command -v pig)"
+go mod verify
 go vet ./...
-go test -race ./...
-mise exec node@24.23.0 -- pig install . --validate-only --json
-mise exec node@24.23.0 -- sh -c 'PIG_BIN="$(command -v pig)" go test -race -count=1 ./...'
+go test -count=1 -race ./...
+packaging/build.sh
+PIG_BIN="$PWD/dist/devflow" DEVFLOW_BUILT=1 go test -count=1 ./integration
+(cd dist && shasum -a 256 -c devflow-darwin-arm64.tar.gz.sha256)
 ```
 
-未传 `PIG_BIN` 时跳过宿主测试。集成用例启动真实 PiG RPC、临时项目和本机回环模拟模型，完成一次真实文件读取，核对开发 → 文档 → 开发 → 架构 → 重置后的请求历史、工具范围、请求次数和脱敏日志。无需线上模型或凭据。
+构建脚本仅写入临时目录和 dist，生成可执行文件、带 PiG 许可说明的压缩包和校验文件。未设置 PIG_BIN 时跳过宿主集成测试。集成测试启动真实 PiG RPC、临时项目和本机模拟模型，验证请求前缀、工具声明、写入、测试、指定路径提交、权限拒绝、中断处理和跨进程恢复。线上模型的缓存命中率和速度需要用实际负载测量。

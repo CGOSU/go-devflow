@@ -1,0 +1,7 @@
+name: devflow
+description: 按角色复用会话的开发工作流
+extensions:
+  - name: devflow
+    origins: [local:./devflow]
+build:
+  extensionRealization: fused

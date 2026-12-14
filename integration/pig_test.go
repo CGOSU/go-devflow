@@ -13,13 +13,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 type request struct {
-	Messages []struct {
+	RawMessages []json.RawMessage
+	RawTools    json.RawMessage
+	Messages    []struct {
 		Role    string
 		Content any
 	}
@@ -27,14 +32,6 @@ type request struct {
 }
 
 func TestRoleRoundTrip(t *testing.T) {
-	bin := os.Getenv("PIG_BIN")
-	if bin == "" {
-		t.Skip("set PIG_BIN to run the PiG integration test")
-	}
-	extension, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
 	logs := filepath.Join(dir, "logs")
 	if err := os.WriteFile(filepath.Join(dir, "private-example.txt"), []byte("READ_WITNESS"), 0600); err != nil {
@@ -47,7 +44,21 @@ func TestRoleRoundTrip(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var raw json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			t.Error(err)
+			return
+		}
+		var original struct {
+			Messages []json.RawMessage
+			Tools    json.RawMessage
+		}
+		if err := json.Unmarshal(raw, &original); err != nil {
+			t.Error(err)
+			return
+		}
+		req.RawMessages, req.RawTools = original.Messages, original.Tools
+		if err := json.Unmarshal(raw, &req); err != nil {
 			t.Error(err)
 			w.WriteHeader(400)
 			return
@@ -69,70 +80,7 @@ func TestRoleRoundTrip(t *testing.T) {
 		fmt.Fprint(w, "data: "+`{"id":"mock","object":"chat.completion.chunk","model":"local","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":40,"completion_tokens":5,"total_tokens":45}}`+"\n\ndata: [DONE]\n\n")
 	}))
 	defer server.Close()
-	agent := filepath.Join(dir, "agent")
-	if err := os.Mkdir(agent, 0700); err != nil {
-		t.Fatal(err)
-	}
-	models := fmt.Sprintf(`{"providers":{"devflowmock":{"baseUrl":"%s/v1","api":"openai-completions","apiKey":"mock-only","models":[{"id":"local","name":"local","contextWindow":32768,"maxTokens":2048}]}}}`, server.URL)
-	if err := os.WriteFile(filepath.Join(agent, "models.json"), []byte(models), 0600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--offline", "--agent-dir", agent, "--mode", "rpc", "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--approve", "-e", extension, "--model", "devflowmock/local", "--tools", "read,grep,find,ls,edit,write,bash")
-	cmd.Dir = dir
-	cmd.Env = []string{"HOME=" + dir, "PATH=" + os.Getenv("PATH"), "TMPDIR=" + dir, "DEVFLOW_TRACE_DIR=" + logs, "GOCACHE=" + filepath.Join(mustCacheDir(t), "go-build"), "GOTOOLCHAIN=local", "GOPROXY=off", "PIG_OFFLINE=1", "PIG_CODING_AGENT_DIR=" + agent}
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		in.Close()
-		cancel()
-		cmd.Wait()
-		if t.Failed() {
-			t.Log(stderr.String())
-		}
-	}()
-	lines := bufio.NewScanner(out)
-	lines.Buffer(nil, 1<<20)
-	run := func(id, task, expect string) {
-		t.Helper()
-		if err := json.NewEncoder(in).Encode(map[string]string{"type": "prompt", "id": id, "message": "/devflow " + task}); err != nil {
-			t.Fatal(err)
-		}
-		for lines.Scan() {
-			var e struct {
-				Type, ID, Method, Message, Error string
-				Success                          bool
-			}
-			if err := json.Unmarshal(lines.Bytes(), &e); err != nil {
-				t.Fatal(err)
-			}
-			if e.Type == "extension_ui_request" && e.Method == "notify" {
-				if !strings.Contains(e.Message, expect) {
-					t.Fatalf("%s: %s", id, e.Message)
-				}
-				return
-			}
-			if e.Type == "extension_error" || (e.Type == "response" && !e.Success) {
-				t.Fatalf("%s: %s", id, lines.Text())
-			}
-			if e.Type == "agent_start" {
-				t.Fatal("unexpected parent model turn")
-			}
-		}
-		t.Fatalf("PiG exited before %s: %v %v", id, ctx.Err(), lines.Err())
-	}
+	run, _ := host(t, dir, server.URL)
 	run("init", "status", "/devflow")
 	run("delta1", "share SHARED_1", "追加")
 	run("a", "developer-test PRIVATE_A", "mock-answer")
@@ -146,10 +94,19 @@ func TestRoleRoundTrip(t *testing.T) {
 		t.Fatalf("expected 5 prompts plus one tool result, got %d", len(inbox))
 	}
 	expected := [][]string{{"PRIVATE_A", "SHARED_1"}, {"PRIVATE_A", "SHARED_1"}, {"PRIVATE_B", "SHARED_1"}, {"PRIVATE_A", "PRIVATE_C", "SHARED_1", "SHARED_2"}, {"PRIVATE_PLAN", "SHARED_1", "SHARED_2"}, {"PRIVATE_D"}}
+	var previous request
 	for i, want := range expected {
 		req := <-inbox
 		if i == 4 && !strings.Contains(fmt.Sprint(req.Messages), "你是架构师") {
 			t.Fatal("role instructions missing")
+		}
+		if i == 1 {
+			previous = req
+		}
+		if i == 3 {
+			if len(req.Messages) < len(previous.Messages) || !reflect.DeepEqual(previous.RawMessages, req.RawMessages[:len(previous.RawMessages)]) || !bytes.Equal(previous.RawTools, req.RawTools) {
+				t.Fatal("developer prefix changed after role switch")
+			}
 		}
 		var history string
 		sawRead := strings.Contains(fmt.Sprint(req.Messages), "READ_WITNESS")
@@ -212,10 +169,113 @@ func TestRoleRoundTrip(t *testing.T) {
 		t.Fatalf("expected exactly one reuse, got %d", reused)
 	}
 }
+
 func mustCacheDir(t *testing.T) string {
 	dir, err := os.UserCacheDir()
 	if err != nil {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+func host(t *testing.T, dir, url string) (func(string, string, string), func()) {
+	bin := os.Getenv("PIG_BIN")
+	if bin == "" {
+		t.Skip("set PIG_BIN to run the PiG integration test")
+	}
+	extension, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logs := filepath.Join(dir, "logs")
+	agent := filepath.Join(dir, "agent")
+	if err := os.MkdirAll(agent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	models := fmt.Sprintf(`{"providers":{"devflowmock":{"baseUrl":"%s/v1","api":"openai-completions","apiKey":"mock-only","models":[{"id":"local","name":"local","contextWindow":32768,"maxTokens":2048}]}}}`, url)
+	if err := os.WriteFile(filepath.Join(agent, "models.json"), []byte(models), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, bin, "--offline", "--agent-dir", agent, "--mode", "rpc", "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--approve", "-e", extension, "--model", "devflowmock/local")
+	if os.Getenv("DEVFLOW_BUILT") == "1" {
+		cmd.Args = slices.DeleteFunc(cmd.Args, func(arg string) bool { return arg == "-e" || arg == extension || arg == "--no-extensions" })
+	}
+	modules, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Args = append(cmd.Args, "-e", "builtin:codemode", "--tools", "read,grep,find,ls,edit,write,bash,codemode")
+	cmd.Dir = dir
+	cmd.Env = []string{"HOME=" + dir, "DEVFLOW_STATE_DIR=" + filepath.Join(dir, "state"), "PATH=" + os.Getenv("PATH"), "TMPDIR=" + agent, "DEVFLOW_TRACE_DIR=" + logs, "GOCACHE=" + filepath.Join(mustCacheDir(t), "go-build"), "GOTOOLCHAIN=local", "GOPROXY=off", "GOMODCACHE=" + strings.TrimSpace(string(modules)), "PIG_OFFLINE=1", "PIG_CODING_AGENT_DIR=" + agent}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	closeHost := sync.OnceFunc(func() {
+		in.Close()
+		cancel()
+		cmd.Wait()
+		if t.Failed() {
+			t.Log(stderr.String())
+		}
+	})
+	t.Cleanup(closeHost)
+	lines := bufio.NewScanner(out)
+	lines.Buffer(nil, 1<<20)
+	run := func(id, task, expect string) {
+		t.Helper()
+		if err := json.NewEncoder(in).Encode(map[string]string{"type": "prompt", "id": id, "message": "/devflow " + task}); err != nil {
+			t.Fatal(err)
+		}
+		notified, responded := false, false
+		for lines.Scan() {
+			var e struct {
+				Type, ID, Method, Message, Error string
+				Success                          bool
+			}
+			if err := json.Unmarshal(lines.Bytes(), &e); err != nil {
+				t.Fatal(err)
+			}
+			if e.Type == "extension_ui_request" && e.Method == "confirm" {
+				allow := strings.Contains(e.Message, "fixture-docs-only") || strings.Contains(e.Message, "go test") || strings.Contains(e.Message, "恢复") || strings.Contains(e.Message, "载入")
+				if err := json.NewEncoder(in).Encode(map[string]any{"type": "extension_ui_response", "id": e.ID, "confirmed": allow}); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			if e.Type == "extension_ui_request" && e.Method == "notify" {
+				if !strings.Contains(e.Message, expect) {
+					t.Fatalf("%s: %s", id, e.Message)
+				}
+				notified = true
+			}
+			if e.Type == "response" && e.ID == id && e.Success {
+				responded = true
+			}
+			if notified && responded {
+				return
+			}
+			if e.Type == "extension_error" || (e.Type == "response" && !e.Success) {
+				t.Fatalf("%s: %s", id, lines.Text())
+			}
+			if e.Type == "agent_start" {
+				t.Fatal("unexpected parent model turn")
+			}
+		}
+		t.Fatalf("PiG exited before %s: %v %v", id, ctx.Err(), lines.Err())
+	}
+
+	return run, closeHost
 }

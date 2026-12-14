@@ -17,6 +17,14 @@ import (
 const maxSize = 2 << 20
 
 type Event struct {
+	Tokens      *int   `json:"contextTokens,omitempty"`
+	Window      int    `json:"contextWindow,omitempty"`
+	Profile     string `json:"profile,omitempty"`
+	Step        int    `json:"step,omitempty"`
+	Attempt     int    `json:"attempt,omitempty"`
+	SharedBytes int    `json:"sharedBytes,omitempty"`
+	FirstTextMS *int64 `json:"firstTextMs,omitempty"`
+
 	Model     string `json:"model,omitempty"`
 	Thinking  string `json:"thinking,omitempty"`
 	FileKey   string `json:"fileKey,omitempty"`
@@ -67,11 +75,14 @@ type Log struct {
 }
 
 func New(dir, runtime string) *Log {
-	id := rand.Text()
+	return ForWorkflow(dir, runtime, rand.Text())
+}
+
+func ForWorkflow(dir, runtime, id string) *Log {
 	log := &Log{runtime: runtime, workflow: id}
 	if dir != "" {
 		log.secret = []byte(rand.Text())
-		log.file = filepath.Join(dir, id+".jsonl")
+		log.file = filepath.Join(dir, id+"-"+runtime+".jsonl")
 	}
 	return log
 }
@@ -83,6 +94,7 @@ func (l *Log) fingerprint(value string) string {
 	mac.Write([]byte(value))
 	return hex.EncodeToString(mac.Sum(nil)[:12])
 }
+
 func (l *Log) ReadInput(e *Event, args map[string]any) {
 	if len(l.secret) == 0 {
 		return
@@ -91,6 +103,7 @@ func (l *Log) ReadInput(e *Event, args map[string]any) {
 		e.FileKey = l.fingerprint(path)
 	}
 }
+
 func (l *Log) ReadResult(e *Event, content []any) {
 	if len(l.secret) == 0 || len(content) != 1 {
 		return
@@ -101,6 +114,12 @@ func (l *Log) ReadResult(e *Event, content []any) {
 		e.TextBytes = &size
 		e.TextKey = l.fingerprint(text)
 	}
+}
+
+func (l *Log) Enabled() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.file != "" && !l.failed
 }
 
 func (l *Log) Status() string {
