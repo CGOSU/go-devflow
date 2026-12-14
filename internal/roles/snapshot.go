@@ -16,6 +16,7 @@ type Reference struct {
 	Key            string
 	Cursor         int
 	File, ID, Leaf string
+	Model          string `json:",omitempty"`
 }
 
 func (w *Workflow) Snapshot() Snapshot {

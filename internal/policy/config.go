@@ -83,10 +83,14 @@ func Load(dir string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	return decode(b)
+}
+
+func decode(b []byte) (Config, error) {
 	var c Config
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
-	if err = dec.Decode(&c); err != nil {
+	if err := dec.Decode(&c); err != nil {
 		return c, err
 	}
 	if dec.Decode(&struct{}{}) != io.EOF || c.Version != 1 || len(c.Roles) != 3 {
@@ -96,7 +100,7 @@ func Load(dir string) (Config, error) {
 		if r.Instruction() == "" {
 			return c, fmt.Errorf("未知角色 %q", r)
 		}
-		if !slices.Contains([]string{"", "auto", "off", "minimal", "low", "medium", "high", "xhigh"}, p.Thinking) {
+		if !slices.Contains([]string{"", "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"}, p.Thinking) {
 			return c, fmt.Errorf("无效推理等级 %q", p.Thinking)
 		}
 		for _, tool := range p.Tools {

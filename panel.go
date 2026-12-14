@@ -15,6 +15,7 @@ import (
 )
 
 type panelItem struct {
+	role                          roles.Role
 	label, hint, detail           string
 	action, body, prompt, confirm string
 }
@@ -30,94 +31,126 @@ const (
 // The controller holds its dispatch gate while a panel is open. The overlay only
 // selects a command. All mutations still go through the ordinary command path.
 func (c *controller) openPanel(ctx sdk.Context) (string, string, error) {
-	p := &controlPanel{theme: ctx.UITheme(), height: ctx.Height, project: filepath.Base(ctx.Cwd()), phase: "空闲", current: "选择操作开始工作流"}
-	trusted, err := ctx.IsProjectTrusted()
-	if err != nil {
-		return "", "", err
-	}
-	cfg := policy.Defaults()
-	var recent []string
-	if trusted {
-		cfg, err = policy.Load(ctx.Cwd())
+	tab, index, message := actionsTab, 0, ""
+	for {
+		p := &controlPanel{tab: tab, theme: ctx.UITheme(), height: ctx.Height, project: filepath.Base(ctx.Cwd()), phase: "空闲", current: "选择操作开始工作流"}
+		p.selected[rolesTab] = index
+		trusted, err := ctx.IsProjectTrusted()
 		if err != nil {
-			p.current = "配置异常 · " + err.Error()
-			p.info = p.current
-			if c.work == nil {
-				p.info += "\n请检查 .devflow.json"
-			}
-		} else {
-			_, statErr := os.Lstat(filepath.Join(ctx.Cwd(), policy.Filename))
-			if c.work == nil && errors.Is(statErr, os.ErrNotExist) {
-				p.add(actionsTab, panelItem{label: "初始化项目", hint: "创建 .devflow.json，启用写入权限与持久化", action: "init", confirm: "在当前项目创建配置并开放开发与文档写入？Shell 和提交仍需逐次确认。"})
-			}
-			if cfg.Persist && c.work == nil {
-				var readErr error
-				recent, readErr = state.RecentFor(ctx.Cwd())
-				if readErr != nil {
-					p.add(resumeTab, panelItem{label: "检查点读取失败", detail: readErr.Error()})
+			return "", "", err
+		}
+		cfg := policy.Defaults()
+		var recent []string
+		if trusted {
+			cfg, err = policy.Load(ctx.Cwd())
+			if err != nil {
+				p.current = "配置异常 · " + err.Error()
+				p.info = p.current
+				if c.work == nil {
+					p.info += "\n请检查 .devflow.json"
+				}
+			} else {
+				_, statErr := os.Lstat(filepath.Join(ctx.Cwd(), policy.Filename))
+				if c.work == nil && errors.Is(statErr, os.ErrNotExist) {
+					p.add(actionsTab, panelItem{label: "初始化项目", hint: "创建 .devflow.json，启用写入权限与持久化", action: "init", confirm: "在当前项目创建配置并开放开发与文档写入？Shell 和提交仍需逐次确认。"})
+				}
+				if cfg.Persist && c.work == nil {
+					var readErr error
+					recent, readErr = state.RecentFor(ctx.Cwd())
+					if readErr != nil {
+						p.add(resumeTab, panelItem{label: "检查点读取失败", detail: readErr.Error()})
+					}
 				}
 			}
+		} else {
+			p.current = "请先在 PiG 信任当前项目"
 		}
-	} else {
-		p.current = "请先在 PiG 信任当前项目"
-	}
-	if c.work != nil {
-		p.info = c.work.flow.Status() + "\n" + c.work.record.ID
-		if goal := c.work.record.Plan.Goal; goal != "" {
-			p.info += "\n目标  " + goal
+		if c.work != nil {
+			p.info = c.work.flow.Status() + "\n" + c.work.record.ID
+			if goal := c.work.record.Plan.Goal; goal != "" {
+				p.info += "\n目标  " + goal
+			}
+			p.setPlan(c.work.record.Plan)
 		}
-		p.setPlan(c.work.record.Plan)
-	}
-	if trusted && err == nil {
-		active, e := ctx.GetActiveTools()
-		if e != nil {
-			return "", "", e
+		if trusted && err == nil {
+			active, e := ctx.GetActiveTools()
+			if e != nil {
+				return "", "", e
+			}
+			if c.work != nil && c.work.broken {
+				p.pending = true
+			}
+			parent, e := ctx.GetSessionID()
+			if e != nil {
+				return "", "", e
+			}
+			key := scope{parent: parent, cwd: ctx.Cwd(), config: cfg.Fingerprint()}
+			effective := c.effectiveConfig(key, cfg)
+			p.staged = effective.Fingerprint() != key.config
+			if p.staged {
+				p.roleMessage = "角色设置已暂存 · 按 s 保存到项目"
+			}
+			if message != "" {
+				p.roleMessage = message
+			}
+			p.setRoles(effective, active, ctx.ModelProvider(), ctx.Model())
+			for i, item := range p.tabs[rolesTab] {
+				before, after := cfg.Roles[item.role], effective.Roles[item.role]
+				if before.Model != after.Model || before.Thinking != after.Thinking {
+					p.tabs[rolesTab][i].label = "* " + item.label
+				}
+			}
+			p.actions(c.work)
 		}
-		if c.work != nil && c.work.broken {
-			p.pending = true
+		if c.work != nil {
+			notice := "结束当前工作流？关闭后无法再恢复这个检查点。"
+			if c.work.broken {
+				notice = "检查点异常。确认释放本次内存会话并保留上次磁盘记录？"
+			}
+			p.add(actionsTab, panelItem{label: "结束工作流", hint: "释放当前角色会话，保留磁盘记录", action: "reset", confirm: notice})
 		}
-		p.setRoles(cfg, active, ctx.ModelProvider(), ctx.Model())
-		p.actions(c.work)
-	}
-	if c.work != nil {
-		notice := "结束当前工作流？关闭后无法再恢复这个检查点。"
-		if c.work.broken {
-			notice = "检查点异常。确认释放本次内存会话并保留上次磁盘记录？"
+		p.add(actionsTab, panelItem{label: "运行详情", hint: "查看角色游标、日志位置与工作流编号", detail: p.diagnostics()})
+		p.setRecent(recent, c.work != nil, cfg.Persist)
+		width := sdk.OverlayPercent(90)
+		if ctx.Width() > 105 {
+			width = sdk.OverlayCells(94)
 		}
-		p.add(actionsTab, panelItem{label: "结束工作流", hint: "释放当前角色会话，保留磁盘记录", action: "reset", confirm: notice})
-	}
-	p.add(actionsTab, panelItem{label: "运行详情", hint: "查看角色游标、日志位置与工作流编号", detail: p.diagnostics()})
-	p.setRecent(recent, c.work != nil, cfg.Persist)
-	width := sdk.OverlayPercent(90)
-	if ctx.Width() > 105 {
-		width = sdk.OverlayCells(94)
-	}
-	choice, err := ctx.Custom(p, sdk.RemoteOverlayOptions{Title: "DevFlow", Overlay: true, OverlayOptions: &sdk.OverlayOptions{Width: width, Anchor: "center"}})
-	if err != nil || choice == nil {
-		return "", "", err
-	}
-	item, ok := p.command(choice)
-	if !ok {
-		return "", "", errors.New("面板选择无效")
-	}
-	if item.confirm != "" {
-		yes, e := ctx.Confirm(item.label, item.confirm)
-		if e != nil || yes != true {
-			return "", "", e
+		options := sdk.RemoteOverlayOptions{Title: "DevFlow", Overlay: true, OverlayOptions: &sdk.OverlayOptions{Width: width, Anchor: "center"}}
+		choice, err := ctx.Custom(p, options)
+		if err != nil || choice == nil {
+			return "", "", err
 		}
-	}
-	if item.prompt != "" {
-		input, ok, e := ctx.Input(item.prompt, "")
-		if e != nil || !ok {
-			return "", "", e
+		if choice == "m" || choice == "s" {
+			tab, index = rolesTab, p.selected[rolesTab]
+			message, err = c.editRole(ctx, p, options, cfg, p.tabs[rolesTab][index].role, choice == "s")
+			if err != nil {
+				return "", "", err
+			}
+			continue
 		}
-		value, _ := input.(string)
-		item.body = strings.TrimSpace(value)
-		if item.body == "" {
-			return "", "", nil
+		item, ok := p.command(choice)
+		if !ok {
+			return "", "", errors.New("面板选择无效")
 		}
+		if item.confirm != "" {
+			yes, e := ctx.Confirm(item.label, item.confirm)
+			if e != nil || yes != true {
+				return "", "", e
+			}
+		}
+		if item.prompt != "" {
+			input, ok, e := ctx.Input(item.prompt, "")
+			if e != nil || !ok {
+				return "", "", e
+			}
+			value, _ := input.(string)
+			item.body = strings.TrimSpace(value)
+			if item.body == "" {
+				return "", "", nil
+			}
+		}
+		return item.action, item.body, nil
 	}
-	return item.action, item.body, nil
 }
 
 func (p *controlPanel) command(choice any) (panelItem, bool) {
@@ -174,10 +207,17 @@ func (p *controlPanel) setRoles(cfg policy.Config, active []string, provider, mo
 			tools = "无工具"
 		}
 		info := fmt.Sprintf("%s  %s\n%s\n模型  %s\n推理  %s\n工具  %s", roleLabels[r], r, r.Instruction(), profile.Model, profile.Thinking, tools)
+		if cfg.Model != "" {
+			mapped := cfg.Roles[r].Model
+			if mapped == "" {
+				mapped = "跟随宿主"
+			}
+			info += "\n项目固定模型优先。已保留的角色模型  " + mapped
+		}
 		if r == roles.Docs {
 			info += "\n该角色的 bash 权限仅用于经确认的文档提交。"
 		}
-		item := panelItem{label: roleLabels[r] + "   " + profile.Model, hint: tools, detail: info}
+		item := panelItem{role: r, label: roleLabels[r] + "   " + profile.Thinking + "   " + profile.Model, hint: tools, detail: info}
 		if !p.pending {
 			item.action = string(r)
 			item.prompt = "输入任务并派发给" + roleLabels[r]

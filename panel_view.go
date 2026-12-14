@@ -10,6 +10,8 @@ import (
 )
 
 type controlPanel struct {
+	section, roleMessage, footer  string
+	staged                        bool
 	project, phase, current, info string
 	pending                       bool
 	completed, total              int
@@ -61,6 +63,10 @@ func (p *controlPanel) HandleInput(data string) (sdk.RemoteComponentResult, erro
 		p.tab = (p.tab + tabCount - 1) % tabCount
 	case "right", "tab":
 		p.tab = (p.tab + 1) % tabCount
+	case "m", "s":
+		if p.tab == rolesTab && len(items) > 0 && (key == "m" || p.staged) {
+			return sdk.RemoteComponentResult{Done: true, Value: key}, nil
+		}
 	case "a":
 		p.tab = actionsTab
 	case "up", "k":
@@ -140,12 +146,16 @@ func (p *controlPanel) Render(width int) []string {
 			title += "  " + accent(strings.Repeat("━", n)) + muted(strings.Repeat("─", 10-n))
 		}
 	}
-	if inner > 36 {
+	if inner > 36 && p.project != "" {
 		title += muted("  ·  " + cleanLine(p.project))
 	}
 	line(title)
 	if rows >= 10 {
-		line(muted(cleanLine(p.current)))
+		message := p.current
+		if p.tab == rolesTab && p.roleMessage != "" {
+			message = p.roleMessage
+		}
+		line(muted(cleanLine(message)))
 	}
 	var tabs []string
 	for i, name := range []string{"操作", "任务", "角色", "恢复"} {
@@ -158,6 +168,8 @@ func (p *controlPanel) Render(width int) []string {
 	}
 	if p.detail != "" {
 		line(accent("详情"))
+	} else if p.section != "" {
+		line(accent(cleanLine(p.section)))
 	} else if inner < 21 {
 		line(tabs[p.tab] + "  ← →")
 	} else {
@@ -173,6 +185,33 @@ func (p *controlPanel) Render(width int) []string {
 	}
 	if inner < 36 {
 		footer = "←→ ↑↓ ↵ d Esc"
+	}
+	if p.footer != "" {
+		footer = p.footer
+		if inner < 42 {
+			footer = "↑↓ 选择  ↵ 确认  Esc 返回"
+		}
+		if inner < 26 {
+			footer = "↑↓ ↵ Esc"
+		}
+	}
+	if p.tab == rolesTab {
+		footer = "m 配置模型与推理  d 详情  ←→ 切页  Esc 关闭"
+		if p.staged {
+			footer = "m 配置  s 保存暂存  d 详情  ←→ 切页  Esc 关闭"
+		}
+		if inner < 46 {
+			footer = "m 配置  d 详情  ←→  Esc"
+			if p.staged {
+				footer = "m 配置  s 保存  d 详情  Esc"
+			}
+		}
+		if inner < 26 {
+			footer = "m 配置  d  Esc"
+			if p.staged {
+				footer = "m 配置 s 保存 Esc"
+			}
+		}
 	}
 	items := p.tabs[p.tab]
 	idx := p.selected[p.tab]

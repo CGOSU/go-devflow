@@ -33,9 +33,13 @@ type work struct {
 	broken   bool
 }
 
+func (k scope) signature() string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{k.provider, k.model, k.thinking, k.tools, k.config}, "\x00"))))
+}
+
 func newWork(ctx sdk.Context, k scope, c policy.Config, active []string, runtime, resume string) (*work, error) {
 	w := &work{key: k, config: c, active: active, children: map[roles.Role]*child{}, release: func() {}}
-	signature := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{k.provider, k.model, k.thinking, k.tools, k.config}, "\x00"))))
+	signature := k.signature()
 	w.record = state.Record{ID: state.ID(), Project: k.cwd, Parent: k.parent, Scope: signature}
 	if !c.Persist && resume != "" {
 		return nil, errors.New("当前项目未启用检查点")
@@ -92,6 +96,12 @@ func newWork(ctx sdk.Context, k scope, c policy.Config, active []string, runtime
 			if r.Plan.Phase == queue.Running {
 				r.Plan.Phase = queue.Unknown
 			}
+			// A session-only model override may have expired since this checkpoint.
+			for role, ref := range r.Snapshot.Slots {
+				if ref.Model != "" && ref.Model != c.Resolve(role, active, k.provider, k.model, k.thinking).Model {
+					delete(r.Snapshot.Slots, role)
+				}
+			}
 			w.record = r
 		}
 		w.dir = filepath.Join(store.Dir, w.record.ID)
@@ -136,7 +146,7 @@ func (w *work) save(ctx sdk.Context) error {
 	}
 	for r, ref := range snap.Slots {
 		prev := w.record.Snapshot.Slots[r]
-		ref.ID, ref.File, ref.Leaf = prev.ID, prev.File, prev.Leaf
+		ref.ID, ref.File, ref.Leaf, ref.Model = prev.ID, prev.File, prev.Leaf, prev.Model
 		snap.Slots[r] = ref
 	}
 	w.record.Snapshot = snap
@@ -200,6 +210,7 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 		if w.record.Snapshot.Slots == nil {
 			w.record.Snapshot.Slots = map[roles.Role]roles.Reference{}
 		}
+		ref.Model = p.Model
 		w.record.Snapshot.Slots[r] = ref
 	}
 	return answer, err

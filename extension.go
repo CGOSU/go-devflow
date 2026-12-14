@@ -33,6 +33,7 @@ type controller struct {
 	scope   scope
 	flow    *roles.Workflow
 	work    *work
+	draft   *roleDraft
 }
 
 func Extension() *sdk.Extension {
@@ -50,6 +51,7 @@ func Extension() *sdk.Extension {
 			c.gate.Lock()
 			defer c.gate.Unlock()
 			c.reset()
+			c.draft = nil
 			ctx.ClearStatus("devflow")
 			return nil, nil
 		})
@@ -196,7 +198,7 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		if action == "resume" {
 			id = body
 		}
-		w, err := newWork(ctx, key, config, active, c.runtime, id)
+		w, err := newWork(ctx, key, c.effectiveConfig(key, config), active, c.runtime, id)
 		if err != nil {
 			return err
 		}
