@@ -29,6 +29,17 @@ pig -e /Users/cgosu/code/Go/devflow -e builtin:codemode --tools read,grep,find,l
 
 `plan` 只调用架构师生成计划。查看任务、验收条件和回执要求后，用 `next` 执行一步或用 `run` 跑完剩余任务。已暂停的队列也可直接使用这两个命令。
 
+## 控制中心
+
+在 PiG 交互终端输入 `/devflow` 或 `/devflow panel`。打开面板不会初始化项目或调用模型。用左右方向键或 Tab 切页，上下选择，Enter 操作，d 看详情，Esc 逐层返回。按 a 回到操作页。
+
+- **操作** 显示当前阶段、完成数和当前任务。按状态提供初始化、规划、单步、连续执行、重排、重试、共享和结束等入口。初始化、重试和结束前会要求确认。
+- **任务** 默认选中当前步骤。按 Enter 查看任务、验收条件、工具回执和结果摘要。上下键滚动长内容。
+- **角色** 显示模型和获准工具，按 d 查看推理配置和职责。队列空闲时按 Enter 输入并派发单项任务。
+- **恢复** 在没有活动工作流时列出当前项目的检查点。选择后只加载状态，跨父会话恢复仍需确认。
+
+面板在派发前关闭。运行中使用 `/devflow stop` 请求中止。RPC 模式下 `/devflow panel` 使用宿主的简化选择框，非交互模式可用 `/devflow status` 查看文字状态。
+
 ## 角色和工具
 
 没有项目配置时仅允许读取和内存会话。`init` 在当前目录独占创建版本 1 的 `.devflow.json`，启用持久化、自动推理等级和下表中的工具。实际权限取角色允许范围、配置和 PiG 已启用工具的交集。已有配置在可信项目里会自动生效。
@@ -54,7 +65,8 @@ pig -e /Users/cgosu/code/Go/devflow -e builtin:codemode --tools read,grep,find,l
 | `/devflow share <信息>` | 追加公共约束。每个角色下次仅收到未消费的部分 |
 | `/devflow plan <目标>`、`replan <约束>` | 生成队列，或保留已完成步骤并重排后续任务 |
 | `/devflow queue <JSON 数组>` | 手工录入计划，省去规划模型调用 |
-| `/devflow panel`、`status` | 菜单和当前进度、角色游标、恢复编号、日志位置 |
+| `/devflow`、`/devflow panel` | 打开控制中心 |
+| `/devflow status` | 文字进度、角色游标、恢复编号、日志位置 |
 | `/devflow stop` 或 `pause` | 请求取消，已发生的操作不会回滚 |
 | `/devflow continue` | 继续暂停的队列，或重新尝试阻塞步骤。先核对已产生的副作用 |
 | `/devflow list`、`resume <完整编号>` | 列出最近 12 个可用检查点，或恢复一个工作流。恢复本身不派发任务 |

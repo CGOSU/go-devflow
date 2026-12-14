@@ -96,7 +96,13 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		return roles.ErrBusy
 	}
 	defer c.gate.Unlock()
-	if action == "panel" {
+	if (action == "" || action == "panel") && ctx.Mode() == "tui" && ctx.HasUI() {
+		var err error
+		action, body, err = c.openPanel(ctx)
+		if err != nil || action == "" {
+			return err
+		}
+	} else if action == "panel" && ctx.Mode() == "rpc" {
 		commands := []string{"status", "list"}
 		if c.work != nil {
 			switch c.work.record.Plan.Phase {
@@ -118,7 +124,7 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		}
 	}
 	switch action {
-	case "", "status":
+	case "", "status", "panel":
 		msg := help
 		if c.work != nil {
 			msg = c.work.status() + "\n" + help
@@ -126,14 +132,18 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		ctx.Notify(msg, "info")
 		return nil
 	case "reset":
+		message := "DevFlow 已清空当前工作流，旧检查点不再可恢复"
 		if c.work != nil {
+			if c.work.broken {
+				message = "DevFlow 已清空当前工作流，请核对上次磁盘记录"
+			}
 			if err := c.work.retire(); err != nil {
 				return err
 			}
 		}
 		c.reset()
 		ctx.ClearStatus("devflow")
-		ctx.Notify("DevFlow 已清空当前工作流，旧检查点不再可恢复", "info")
+		ctx.Notify(message, "info")
 		return nil
 	}
 	trusted, err := ctx.IsProjectTrusted()
@@ -144,11 +154,7 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		return errors.New("请先在 PiG 信任当前项目")
 	}
 	if action == "list" {
-		store, err := state.Open(ctx.Cwd())
-		if err != nil {
-			return err
-		}
-		rows, err := store.Recent()
+		rows, err := state.RecentFor(ctx.Cwd())
 		if err != nil {
 			return err
 		}

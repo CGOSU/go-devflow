@@ -32,6 +32,27 @@ type Store struct {
 }
 
 func Open(cwd string) (Store, error) {
+	s, err := location(cwd)
+	if err != nil {
+		return Store{}, err
+	}
+	return s, os.MkdirAll(s.Dir, 0700)
+}
+
+// RecentFor does not create state directories when browsing the control panel.
+func RecentFor(cwd string) ([]string, error) {
+	s, err := location(cwd)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.Recent()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return rows, err
+}
+
+func location(cwd string) (Store, error) {
 	base := os.Getenv("DEVFLOW_STATE_DIR")
 	if base == "" {
 		dir, err := os.UserConfigDir()
@@ -44,9 +65,6 @@ func Open(cwd string) (Store, error) {
 		return Store{}, errors.New("DEVFLOW_STATE_DIR 需要绝对路径")
 	}
 	dir := filepath.Join(base, fmt.Sprintf("%x", sha256.Sum256([]byte(cwd)))[:24])
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return Store{}, err
-	}
 	return Store{dir}, nil
 }
 
