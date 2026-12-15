@@ -12,6 +12,7 @@ import (
 
 type child struct {
 	*sdk.AgentSession
+	bar                        *statusBar
 	log                        *trace.Log
 	cwd                        string
 	seen                       reads
@@ -62,6 +63,10 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 		return calls[id]
 	}
 	off := s.Subscribe(func(e map[string]any) {
+		if s.bar != nil {
+			kind, _ := e["type"].(string)
+			s.bar.observe(true, kind, e)
+		}
 		switch e["type"] {
 		case "turn_start":
 			turn++

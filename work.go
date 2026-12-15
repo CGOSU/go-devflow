@@ -20,6 +20,7 @@ import (
 const handoffBudget = 1600
 
 type work struct {
+	bar      *statusBar
 	extra    supplementalRuntime
 	key      scope
 	config   policy.Config
@@ -133,8 +134,12 @@ func (w *work) phaseLabel() string {
 	return w.record.Plan.Phase.Label()
 }
 
+func (w *work) shortID() string {
+	return w.record.ID[:min(8, len(w.record.ID))]
+}
+
 func (w *work) badge() string {
-	return w.progressBadge(w.phaseLabel())
+	return statusLine(0, w.progressBadge(w.phaseLabel()), w.shortID())
 }
 
 func (w *work) progressBadge(label string) string {
@@ -217,7 +222,11 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 		s.thinking, s.requested = st.ThinkingLevel, p.Thinking
 	}
 	// Planning can run while the previous queue is still paused or empty.
-	ctx.SetStatus("devflow", w.progressBadge(queue.Running.Label())+" · "+roleLabels[r]+" · "+p.Model)
+	if ctx.Mode() == "tui" {
+		w.bar.begin(ctx, roleLabels[r], p.Model, w.progressBadge(queue.Running.Label()))
+	} else {
+		ctx.SetStatus("devflow", w.progressBadge(queue.Running.Label())+" · "+roleLabels[r]+" · "+p.Model)
+	}
 	answer, err := w.flow.Run(run, r, text, func(role roles.Role, log *trace.Log) (roles.Session, error) {
 		session, err := w.openChild(ctx, role, w.key, p, log, w.dir, w.record.Snapshot.Slots[role])
 		if err != nil {
@@ -226,6 +235,9 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 		w.children[role] = session
 		return session, nil
 	})
+	if ctx.Mode() == "tui" {
+		w.bar.finish(ctx, true, err)
+	}
 	if err == nil && w.config.Persist {
 		ref, err := w.children[r].reference()
 		if err != nil {

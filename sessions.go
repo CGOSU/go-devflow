@@ -125,8 +125,12 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 			return nil, fmt.Errorf("PiG 未激活指定工具 %s", name)
 		}
 	}
+	var bar *statusBar
+	if ctx.Mode() == "tui" {
+		bar = w.bar
+	}
 	ok = true
-	return &child{AgentSession: s, cwd: key.cwd, seen: make(reads), log: log, model: p.Model, thinking: state.ThinkingLevel, requested: p.Thinking, sessionID: state.SessionID, file: state.SessionFile}, nil
+	return &child{AgentSession: s, bar: bar, cwd: key.cwd, seen: make(reads), log: log, model: p.Model, thinking: state.ThinkingLevel, requested: p.Thinking, sessionID: state.SessionID, file: state.SessionFile}, nil
 }
 
 // Keep child transcripts out of the user's normal conversation list. Opening a

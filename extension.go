@@ -26,6 +26,7 @@ const help = `DevFlow · /devflow init | panel | list | status | reset | stop
 type scope struct{ parent, cwd, provider, model, thinking, tools, config string }
 
 type controller struct {
+	bar     statusBar
 	gate    sync.Mutex
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -39,6 +40,7 @@ type controller struct {
 func Extension() *sdk.Extension {
 	e := sdk.New("devflow")
 	c := &controller{runtime: rand.Text()}
+	c.bar.register(e)
 	e.Command("devflow", "角色会话、任务编排和检查点", func(ctx sdk.Context, args string) error {
 		if err := c.command(ctx, args); err != nil {
 			ctx.Notify("DevFlow · "+err.Error(), "error")
@@ -52,7 +54,7 @@ func Extension() *sdk.Extension {
 			defer c.gate.Unlock()
 			c.reset()
 			c.draft = nil
-			ctx.ClearStatus("devflow")
+			c.bar.reset(ctx)
 			return nil, nil
 		})
 	}
@@ -144,7 +146,7 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 			}
 		}
 		c.reset()
-		ctx.ClearStatus("devflow")
+		c.bar.reset(ctx)
 		ctx.Notify(message, "info")
 		return nil
 	}
@@ -206,6 +208,7 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		if err != nil {
 			return err
 		}
+		c.bar.attach(w)
 		c.work = w
 		c.flow = w.flow
 		c.scope = key
@@ -214,7 +217,7 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 	}
 	w := c.work
 	if action == "resume" {
-		ctx.SetStatus("devflow", w.badge())
+		c.bar.update(ctx, w)
 		ctx.Notify(w.status(), "info")
 		return nil
 	}
@@ -227,7 +230,7 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		c.mu.Lock()
 		c.cancel = nil
 		c.mu.Unlock()
-		ctx.SetStatus("devflow", w.badge())
+		c.bar.update(ctx, w)
 	}()
 	go func() {
 		select {
