@@ -39,8 +39,20 @@ func Open(cwd string) (Store, error) {
 	return s, os.MkdirAll(s.Dir, 0700)
 }
 
+// RecentWorkflow is a read-only projection, never a second persisted record.
+type RecentWorkflow struct {
+	ID, Title        string
+	Phase            queue.Phase
+	Completed, Total int
+	Updated          time.Time
+}
+
+func (r RecentWorkflow) String() string {
+	return fmt.Sprintf("%s  %s  %d/%d  %s", r.ID, r.Phase, r.Completed, r.Total, r.Updated.Format("01-02 15:04"))
+}
+
 // RecentFor does not create state directories when browsing the control panel.
-func RecentFor(cwd string) ([]string, error) {
+func RecentFor(cwd string) ([]RecentWorkflow, error) {
 	s, err := location(cwd)
 	if err != nil {
 		return nil, err
@@ -153,7 +165,7 @@ func (s Store) Claim(id string) (func(), error) {
 }
 
 // Recent lists current-project checkpoints without opening model transcripts.
-func (s Store) Recent() ([]string, error) {
+func (s Store) Recent() ([]RecentWorkflow, error) {
 	entries, err := os.ReadDir(s.Dir)
 	if err != nil {
 		return nil, err
@@ -174,7 +186,7 @@ func (s Store) Recent() ([]string, error) {
 		}
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].stamp > files[j].stamp })
-	var rows []string
+	var rows []RecentWorkflow
 	for _, file := range files {
 		r, err := s.Load(file.name)
 		if err != nil || r.Closed {
@@ -184,7 +196,11 @@ func (s Store) Recent() ([]string, error) {
 		if phase == queue.Running {
 			phase = queue.Unknown
 		}
-		rows = append(rows, fmt.Sprintf("%s  %s  %d/%d  %s", file.name, phase, r.Plan.Index, len(r.Plan.Tasks), time.Unix(0, file.stamp).Local().Format("01-02 15:04")))
+		title := r.Plan.Goal
+		if title == "" && len(r.Plan.Tasks) > 0 {
+			title = r.Plan.Tasks[min(r.Plan.Index, len(r.Plan.Tasks)-1)].Task
+		}
+		rows = append(rows, RecentWorkflow{ID: file.name, Title: title, Phase: phase, Completed: r.Plan.Index, Total: len(r.Plan.Tasks), Updated: time.Unix(0, file.stamp).Local()})
 		if len(rows) == 12 {
 			break
 		}

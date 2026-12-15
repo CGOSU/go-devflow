@@ -22,6 +22,27 @@ const (
 	Done    Phase = "done"
 )
 
+func (phase Phase) Label() string {
+	switch phase {
+	case Ready:
+		return "待执行"
+	case Running:
+		return "执行中"
+	case Paused:
+		return "已暂停"
+	case Blocked:
+		return "受阻"
+	case Unknown:
+		return "结果未知"
+	case Done:
+		return "已完成"
+	case "":
+		return "空闲"
+	default:
+		return "状态异常"
+	}
+}
+
 type Step struct {
 	Require []string   `json:"require,omitempty"`
 	Role    roles.Role `json:"role"`

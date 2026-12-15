@@ -126,17 +126,39 @@ func newWork(ctx sdk.Context, k scope, c policy.Config, active []string, runtime
 	return w, nil
 }
 
-func (w *work) badge() string {
-	p := w.record.Plan
-	return fmt.Sprintf("DevFlow %s · %d/%d · %s", p.Phase, p.Index, len(p.Tasks), w.record.ID[:8])
+func (w *work) phaseLabel() string {
+	if w.broken {
+		return "检查点异常"
+	}
+	return w.record.Plan.Phase.Label()
 }
 
-func (w *work) status() string {
+func (w *work) badge() string {
+	return w.progressBadge(w.phaseLabel())
+}
+
+func (w *work) progressBadge(label string) string {
+	p := w.record.Plan
+	if len(p.Tasks) == 0 {
+		return "DevFlow · " + label
+	}
+	return fmt.Sprintf("DevFlow · %s · %d/%d", label, p.Index, len(p.Tasks))
+}
+
+func (w *work) summary() string {
 	id := "内存模式"
 	if w.config.Persist {
 		id = "恢复编号 " + w.record.ID
 	}
-	return w.flow.Status() + "\n" + id + "\n" + w.record.Plan.Display()
+	return w.flow.Status(w.phaseLabel()) + "\n" + id
+}
+
+func (w *work) status() string {
+	text := w.summary() + "\n" + w.record.Plan.Display()
+	if w.record.Plan.Phase == queue.Unknown && !w.broken {
+		text += "\n核对结果后使用 /devflow retry --confirm-unknown 或 /devflow reset"
+	}
+	return text
 }
 
 func (w *work) save(ctx sdk.Context) error {
@@ -194,7 +216,8 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 		}
 		s.thinking, s.requested = st.ThinkingLevel, p.Thinking
 	}
-	ctx.SetStatus("devflow", w.badge()+" · "+string(r)+" · "+p.Model)
+	// Planning can run while the previous queue is still paused or empty.
+	ctx.SetStatus("devflow", w.progressBadge(queue.Running.Label())+" · "+roleLabels[r]+" · "+p.Model)
 	answer, err := w.flow.Run(run, r, text, func(role roles.Role, log *trace.Log) (roles.Session, error) {
 		session, err := w.openChild(ctx, role, w.key, p, log, w.dir, w.record.Snapshot.Slots[role])
 		if err != nil {

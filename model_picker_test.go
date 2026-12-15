@@ -133,3 +133,28 @@ func TestScopedDraftAndSelectiveSessionReset(t *testing.T) {
 		t.Fatal(snap)
 	}
 }
+
+func TestPickerSeparatesCurrentValueFromCursor(t *testing.T) {
+	m := pickerFixture(t)
+	m.HandleInput("\x1b[B")
+	frame := strings.Join(m.Render(74), "\n")
+	for _, line := range strings.Split(frame, "\n") {
+		if strings.Contains(line, "当前") && !strings.Contains(line, "跟随宿主") {
+			t.Fatal(frame)
+		}
+	}
+	if !strings.Contains(frame, "当前") || !strings.Contains(tui.StripTerminalSequences(frame), "› a/basic") {
+		t.Fatal(frame)
+	}
+	m.HandleInput(strings.Repeat("长名称", 15) + "tail")
+	frame = strings.Join(m.Render(38), "\n")
+	if !strings.Contains(frame, "tail") || !strings.Contains(frame, "Ctrl+U") || strings.Contains(frame, "下一步") {
+		t.Fatal(frame)
+	}
+	m.HandleInput("\x15")
+	m.Render(16)
+	m.HandleInput("\r")
+	if m.step != modelStep {
+		t.Fatal("advanced while hidden")
+	}
+}

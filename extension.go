@@ -156,9 +156,13 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		return errors.New("请先在 PiG 信任当前项目")
 	}
 	if action == "list" {
-		rows, err := state.RecentFor(ctx.Cwd())
+		recent, err := state.RecentFor(ctx.Cwd())
 		if err != nil {
 			return err
+		}
+		rows := make([]string, 0, len(recent))
+		for _, row := range recent {
+			rows = append(rows, row.String())
 		}
 		if len(rows) == 0 {
 			rows = []string{"没有可用检查点"}

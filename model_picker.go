@@ -126,6 +126,9 @@ func (m *modelPicker) selection() policy.Profile {
 func (m *modelPicker) HandleInput(data string) (sdk.RemoteComponentResult, error) {
 	var result sdk.RemoteComponentResult
 	key, _ := tui.ParseKey(data)
+	if m.view.tooSmall && key != "escape" && key != "ctrl+c" {
+		return result, nil
+	}
 	if key == "ctrl+c" {
 		result.Done = true
 		return result, nil
@@ -212,27 +215,45 @@ func (m *modelPicker) Render(width int) []string {
 	v.tabs[0] = nil
 	v.phase = m.role
 	v.selected[0] = m.index
-	v.footer = "↑↓ 选择  Enter 下一步  Esc 返回"
+	v.pickerStep = m.step + 1
+	v.footer, v.extraKey = "下一步", ""
 	add := func(label, hint string, current bool) {
+		meta := ""
 		if current {
-			label = "● " + label
+			meta = "当前"
 		}
-		v.add(0, panelItem{label: label, hint: hint})
+		v.add(0, panelItem{label: label, hint: hint, meta: meta})
 	}
 	switch m.step {
 	case modelStep:
-		v.current = "输入关键词搜索提供方、模型 ID 或名称"
+		v.current = "输入名称或模型 ID 搜索"
 		if m.fixed != "" {
 			v.current = "项目固定模型优先 · " + m.fixed + "，角色映射仅保留"
 		}
-		v.section = "模型  /  " + m.query + "▏"
-		v.empty[0] = "无匹配项，按 Ctrl+U 清空搜索"
+		v.section = "选择模型"
+		if m.query != "" {
+			v.extraKey = "Ctrl+U 清空"
+			query := cleanLine(m.query)
+			if w := tui.VisibleWidth(query); w > width-13 {
+				query = "…" + tui.SliceByColumn(query, max(0, w-width+14), max(0, width-14), true)
+			}
+			v.section = "搜索  " + query + "▏"
+		}
+		if len(m.filtered) > 0 && len(m.filtered[m.index].levels) == 0 {
+			v.footer = ""
+		}
+		v.empty[0] = "没有匹配的模型"
 		for _, opt := range m.filtered {
 			label := opt.id
 			if label == "" {
 				label = opt.name
 			}
 			hint := strings.Join(opt.levels, " · ")
+			if hint == "off" {
+				hint = "仅支持关闭推理"
+			} else if hint != "" {
+				hint = "支持  " + hint
+			}
 			if hint == "" {
 				hint = "此模型没有可用的推理等级"
 			}
@@ -247,20 +268,26 @@ func (m *modelPicker) Render(width int) []string {
 		if m.fixed != "" {
 			v.section += " · 与项目固定模型共同支持"
 		}
-		v.footer = "↑↓ 选择  Enter 继续  Ctrl+S 保存  Esc 返回"
+		v.footer, v.extraKey = "继续", "Ctrl+S 保存"
 		for _, level := range m.levels {
 			hint := "固定使用该等级"
 			switch level {
 			case "":
 				hint = "沿用宿主推理等级，按模型能力调整"
 			case "auto":
-				hint = "按职责与任务选择，按模型能力调整"
+				hint = "按角色和任务自动选择等级"
 			case "off":
 				hint = "关闭推理"
 			case "max":
 				hint = "最高推理等级，耗时和成本可能增加"
 			}
-			add(thinkingLabel(level), hint, m.original.Thinking == level)
+			label := level
+			if label == "" {
+				label = "跟随宿主"
+			} else if label == "auto" {
+				label = "auto  自动"
+			}
+			add(label, hint, m.original.Thinking == level)
 		}
 	case applyStep:
 		v.current = m.chosen.id
@@ -268,7 +295,10 @@ func (m *modelPicker) Render(width int) []string {
 			v.current = m.chosen.name
 		}
 		v.section = "推理  ·  " + thinkingLabel(m.levels[m.levelIndex])
-		v.footer = "↑↓ 选择  Enter 应用  Esc 返回"
+		v.footer = "暂存"
+		if m.index == 1 {
+			v.footer = "确认保存"
+		}
 		add("仅当前会话", "立即暂存，切换会话后失效", false)
 		add("保存到项目", "写入 .devflow.json，包含其他暂存的角色设置", false)
 	}

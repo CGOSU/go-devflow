@@ -67,7 +67,7 @@ func New(log *trace.Log) *Workflow {
 	return &Workflow{log: log, sessions: make(map[Role]*slot)}
 }
 
-func (w *Workflow) Status() string {
+func (w *Workflow) Status(phase string) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var parts []string
@@ -76,14 +76,14 @@ func (w *Workflow) Status() string {
 			parts = append(parts, fmt.Sprintf("%s %s (%d/%d)", r, s.key, s.cursor, len(w.shared)))
 		}
 	}
-	state := "空闲"
+	state := phase
 	switch {
 	case w.closed:
 		state = "已结束"
 	case w.active != nil:
 		state = "执行中"
 	case w.unknown:
-		state = "结果未确认，核对后使用 /devflow retry --confirm-unknown 或 reset"
+		state = "结果未知"
 	}
 	return fmt.Sprintf("DevFlow · %s · 已派发 %d 次 · 共享 %d 条\n%s\n日志 %s", state, w.tasks, len(w.shared), strings.Join(parts, "\n"), w.log.Status())
 }
