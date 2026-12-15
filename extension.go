@@ -35,12 +35,15 @@ type controller struct {
 	flow    *roles.Workflow
 	work    *work
 	draft   *roleDraft
+	follow  roles.Role
 }
 
 func Extension() *sdk.Extension {
 	e := sdk.New("devflow")
 	c := &controller{runtime: rand.Text()}
 	c.bar.register(e)
+	e.OnEvent("input", c.input)
+	e.EntryRenderer(routeEntry, renderRouteEntry)
 	e.Command("devflow", "角色会话、任务编排和检查点", func(ctx sdk.Context, args string) error {
 		if err := c.command(ctx, args); err != nil {
 			ctx.Notify("DevFlow · "+err.Error(), "error")
@@ -76,6 +79,7 @@ func (c *controller) reset() {
 	if c.work != nil {
 		c.work.release()
 	}
+	c.follow = ""
 	c.flow = nil
 	c.work = nil
 }
@@ -100,6 +104,10 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		return roles.ErrBusy
 	}
 	defer c.gate.Unlock()
+	return c.dispatch(ctx, action, body, func(answer string) { ctx.Notify(answer, "info") })
+}
+
+func (c *controller) dispatch(ctx sdk.Context, action, body string, reply func(string)) error {
 	if (action == "" || action == "panel") && ctx.Mode() == "tui" && ctx.HasUI() {
 		var err error
 		action, body, err = c.openPanel(ctx)
@@ -239,7 +247,15 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		case <-run.Done():
 		}
 	}()
-	return w.handle(run, ctx, action, body)
+	err = w.handle(run, ctx, action, body, reply)
+	if action != "share" {
+		c.follow = ""
+		p := w.record.Plan
+		if err == nil && p.Phase == queue.Done && len(p.Tasks) == 1 && p.Tasks[0].Check == "" {
+			c.follow = p.Tasks[0].Role
+		}
+	}
+	return err
 }
 
 func hostScope(ctx sdk.Context) (scope, policy.Config, []string, error) {
@@ -273,7 +289,7 @@ func hostScope(ctx sdk.Context) (scope, policy.Config, []string, error) {
 	return k, config, active, nil
 }
 
-func (w *work) handle(run context.Context, ctx sdk.Context, action, body string) error {
+func (w *work) handle(run context.Context, ctx sdk.Context, action, body string, reply func(string)) error {
 	if w.broken {
 		return errors.New("检查点异常，已停止。请重新打开项目核对持久状态")
 	}
@@ -356,7 +372,7 @@ func (w *work) handle(run context.Context, ctx sdk.Context, action, body string)
 	}
 	answer, err := w.execute(run, ctx, action == "next")
 	if answer != "" {
-		ctx.Notify(answer, "info")
+		reply(answer)
 	}
 	return err
 }

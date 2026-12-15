@@ -54,7 +54,7 @@ func TestQueueReservesSummarySpaceBeforeDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := `[{"role":"developer-test","task":"a","check":"ok"},{"role":"docs-commit","task":"b","check":"ok"}]`
-	if err := w.handle(context.Background(), sdk.Context{}, "queue", input); err == nil || w.record.Plan.Current() != nil {
+	if err := w.handle(context.Background(), sdk.Context{}, "queue", input, nil); err == nil || w.record.Plan.Current() != nil {
 		t.Fatal("accepted oversized queue")
 	}
 	plan, err := queue.Decode("", `[{"role":"developer-test","task":"a","check":"ok"}]`)
@@ -62,7 +62,7 @@ func TestQueueReservesSummarySpaceBeforeDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.record.Plan = plan
-	if err = w.handle(context.Background(), sdk.Context{}, "share", "x"); err == nil {
+	if err = w.handle(context.Background(), sdk.Context{}, "share", "x", nil); err == nil {
 		t.Fatal("manual share used reserved handoff space")
 	}
 	if err = w.flow.CheckSpace(handoffBudget); err != nil {

@@ -61,3 +61,35 @@ func TestRejectInvalidPlan(t *testing.T) {
 		}
 	}
 }
+
+func TestAutomaticRoleSelection(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want roles.Role
+	}{
+		{"请帮我分析模型缓存命中率", roles.Architect},
+		{"先审查 README 的说明", roles.Architect},
+		{"修复了吗？", roles.Architect},
+		{"Review the implementation", roles.Architect},
+		{"麻烦你更新一下 README.md", roles.Docs},
+		{"再把文档补齐", roles.Docs},
+		{"请提交这次文档变更", roles.Docs},
+		{"Please update the docs", roles.Docs},
+		{"帮我修复下问题", roles.Developer},
+		{"继续实现自动选角", roles.Developer},
+		{"把推理配置也做到面板里", roles.Developer},
+		{"Run the unit tests", roles.Developer},
+		{"继续", roles.Docs},
+		{"你好", ""},
+		{"谢谢\n修复是引用内容", ""},
+		{"不要修改文件", ""},
+		{"planet", ""},
+	} {
+		if got := DetectRole(tc.text, roles.Docs); got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.text, got, tc.want)
+		}
+	}
+	if DetectRole("继续", "") != "" || Route("未明确类别的工作") != roles.Developer {
+		t.Fatal("plain conversation must not inherit the explicit command fallback")
+	}
+}

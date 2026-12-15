@@ -112,21 +112,6 @@ func unfence(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func Route(task string) roles.Role {
-	t := strings.ToLower(strings.TrimSpace(task))
-	for _, word := range []string{"分析", "规划", "审阅", "设计", "调查", "review ", "plan ", "explain "} {
-		if strings.HasPrefix(t, word) {
-			return roles.Architect
-		}
-	}
-	for _, word := range []string{"文档", "整理文档", "更新文档", "写文档", "更新readme", "更新 readme", "docs ", "readme ", "撰写"} {
-		if strings.HasPrefix(t, word) {
-			return roles.Docs
-		}
-	}
-	return roles.Developer
-}
-
 func (p *Plan) Current() *Task {
 	if p.Index < 0 || p.Index >= len(p.Tasks) {
 		return nil
