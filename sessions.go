@@ -31,7 +31,7 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 		}
 		options.SessionManager = &mgr
 	}
-	eff := &efficiency{cfg: w.config.Efficiency()}
+	eff := &efficiency{cfg: w.config.Efficiency(), savings: w.savings}
 	if role != roles.Developer || !slices.Contains(p.Tools, "bash") {
 		eff.cfg.Reducer = false
 		eff.cfg.ActionFusion = false

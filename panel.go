@@ -131,7 +131,7 @@ func (c *controller) panelSnapshot(ctx sdk.Context) (*controlPanel, policy.Confi
 		}
 		p.add(actionsTab, panelItem{label: "结束工作流", hint: hint, action: "reset", confirm: notice})
 	}
-	p.add(actionsTab, panelItem{label: "运行详情", hint: "查看会话、公共信息与日志位置", detail: p.diagnostics()})
+	p.add(actionsTab, panelItem{label: "运行详情", hint: "查看 SoL 节省量、会话与日志位置", detail: p.diagnostics()})
 	p.setRecent(recent, c.work != nil, cfg.Persist)
 	if p.warning != "" && c.work == nil {
 		p.empty[resumeTab] = "暂时无法读取检查点"

@@ -19,7 +19,18 @@ import (
 	"devflow/internal/roles"
 )
 
+// SoLSavings holds cumulative reductions, not billed token usage.
+type SoLSavings struct {
+	Packed, Reduced, Compacted int
+	Recalls, Fusions           int
+}
+
+func (s SoLSavings) Total() int {
+	return s.Packed + s.Reduced + s.Compacted
+}
+
 type Record struct {
+	Savings                          SoLSavings `json:"Savings,omitzero"`
 	ID, Project, Parent, Leaf, Scope string
 	Revision                         int
 	Snapshot                         roles.Snapshot

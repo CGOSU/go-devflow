@@ -21,6 +21,7 @@ const handoffBudget = 1600
 
 type work struct {
 	bar      *statusBar
+	savings  *savingsMeter
 	extra    supplementalRuntime
 	key      scope
 	config   policy.Config
@@ -109,6 +110,7 @@ func newWork(ctx sdk.Context, k scope, c policy.Config, active []string, runtime
 		w.dir = filepath.Join(store.Dir, w.record.ID)
 		ok = true
 	}
+	w.savings = newSavingsMeter(c.Efficiency(), w.record.Savings)
 	w.log = trace.ForWorkflow(traceDir(), runtime, w.record.ID)
 	flow, err := roles.Restore(w.log, w.record.Snapshot)
 	if err != nil {
@@ -139,7 +141,7 @@ func (w *work) shortID() string {
 }
 
 func (w *work) badge() string {
-	return statusLine(0, w.progressBadge(w.phaseLabel()), w.shortID())
+	return statusLine(0, w.progressBadge(w.phaseLabel()), w.savings.label(), w.shortID())
 }
 
 func (w *work) progressBadge(label string) string {
@@ -155,7 +157,7 @@ func (w *work) summary() string {
 	if w.config.Persist {
 		id = "恢复编号 " + w.record.ID
 	}
-	return w.flow.Status(w.phaseLabel()) + "\n" + id
+	return w.flow.Status(w.phaseLabel()) + "\n" + id + "\n" + w.savings.detail()
 }
 
 func (w *work) status() string {
@@ -167,6 +169,7 @@ func (w *work) status() string {
 }
 
 func (w *work) save(ctx sdk.Context) error {
+	w.record.Savings = w.savings.snapshot()
 	snap := w.flow.Snapshot()
 	if !w.config.Persist {
 		w.record.Snapshot = snap

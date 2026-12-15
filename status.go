@@ -1,10 +1,13 @@
 package devflow
 
 import (
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	"github.com/MichaelKinsy/PiG/extensions/sdk/tui"
 )
 
 // Parent and role sessions share one footer. Only the active source can
@@ -12,6 +15,7 @@ import (
 type statusBar struct {
 	mu                sync.Mutex
 	active            *activity
+	savings           *savingsMeter
 	done              chan struct{}
 	workflow, shortID string
 	last              []string
@@ -50,6 +54,7 @@ func (b *statusBar) reset(ctx sdk.Context) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.stopLocked()
+	b.savings = nil
 	b.workflow, b.shortID, b.rendered, b.last, b.total = "", "", "", nil, 0
 	ctx.ClearStatus("devflow")
 }
@@ -120,6 +125,7 @@ func (b *statusBar) attach(w *work) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	w.bar = b
+	b.savings = w.savings
 	b.last = nil
 	b.shortID = w.shortID()
 }
@@ -144,6 +150,23 @@ func (b *statusBar) line(width int, now time.Time) string {
 		}
 	} else {
 		parts = append(parts, b.last...)
+	}
+	if label := b.savings.label(); label != "" {
+		// Keep the current action and TPS first, ahead of optional details.
+		pos := 1
+		if len(parts) > 1 && (strings.HasSuffix(parts[1], " TPS") || parts[1] == "TPS —") {
+			pos++
+		}
+		if width > 0 {
+			fits := func() bool { return tui.VisibleWidth(statusLine(0, parts[:pos]...))+3+tui.VisibleWidth(label) <= width }
+			if b.active == nil && !fits() {
+				parts[0] = strings.TrimPrefix(parts[0], "DevFlow · ")
+			}
+			if !fits() {
+				label = strings.TrimSuffix(strings.Replace(label, "省≈", "≈", 1), " tok")
+			}
+		}
+		parts = slices.Insert(parts, pos, label)
 	}
 	parts = append(parts, b.shortID)
 	return statusLine(width, parts...)

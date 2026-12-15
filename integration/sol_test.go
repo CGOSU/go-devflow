@@ -1,7 +1,6 @@
 package integration
 
 import (
-	"devflow/internal/trace"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +11,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"devflow/internal/state"
+	"devflow/internal/trace"
 )
 
 var handlePattern = regexp.MustCompile(`obs_[a-zA-Z0-9-]+_[0-9a-f]{24}`)
@@ -126,10 +128,21 @@ func TestRolePackingAndRecall(t *testing.T) {
 	if len(states) != 1 {
 		t.Fatal(states)
 	}
+	data, err := os.ReadFile(states[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record state.Record
+	if err := json.Unmarshal(data, &record); err != nil || record.Savings.Packed <= 0 {
+		t.Fatalf("missing savings: %v %+v", err, record.Savings)
+	}
+	expected := fmt.Sprintf("累计精简约 %d tokens", record.Savings.Packed)
 	run, _ = host(t, dir, server.URL)
-	run("resume", "resume "+strings.TrimSuffix(filepath.Base(states[0]), ".json"), "")
+	run("resume", "resume "+strings.TrimSuffix(filepath.Base(states[0]), ".json"), expected)
 	run("again", "architect again", "OK")
 	run("other", "docs-commit other", "DENIED")
+	run("savings", "status", expected)
+	run("recalls", "status", "召回 1 次")
 	checkTrace(t, dir, "EVIDENCE_END", map[string]string{"sol.pack": "packed", "sol.recall": ""})
 }
 
@@ -202,6 +215,7 @@ func TestFusionAndReduction(t *testing.T) {
 	run("check", "developer-test test", "REDUCED")
 	run("reject", "developer-test edit", "REJECTED")
 	run("nested", "developer-test scripted", "BLOCKED")
+	run("savings", "status", "召回 1 次 · 动作融合 1 次")
 	if _, err := os.Stat(filepath.Join(dir, "nested.txt")); !os.IsNotExist(err) {
 		t.Fatal("nested action mutated file")
 	}

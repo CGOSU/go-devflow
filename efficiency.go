@@ -14,6 +14,7 @@ import (
 // Each instance belongs to a single role session, including across multiple
 // prompts. Never attach a global context handler to the parent conversation.
 type efficiency struct {
+	savings                      *savingsMeter
 	cfg                          sol.Config
 	emit                         func(trace.Event)
 	manager                      sdk.SessionManager
@@ -25,6 +26,7 @@ type efficiency struct {
 }
 
 func (e *efficiency) report(event trace.Event) {
+	e.savings.observe(event)
 	if e.emit != nil {
 		e.emit(event)
 	}
@@ -86,7 +88,8 @@ func (s *child) pack(ctx context.Context, forecast int) {
 		return
 	}
 	e.pending = false
-	suffix, sends, edits := 0, 0, 0
+	suffix, sends := 0, 0
+	var edits []trace.Event
 	for i := len(projection.Entries) - 1; i >= 0 && ctx.Err() == nil; i-- {
 		entry := projection.Entries[i]
 		for j := len(entry.Messages) - 1; j >= 0; j-- {
@@ -110,10 +113,9 @@ func (s *child) pack(ctx context.Context, forecast int) {
 						if _, err := e.manager.AppendContextEdit(id, map[string]any{"content": placeholder}); err != nil {
 							e.report(trace.Event{Event: "sol.pack", Status: "edit_failed"})
 						} else {
-							edits++
 							saved := size - replacement
 							size = replacement
-							e.report(trace.Event{Event: "sol.pack", Status: "packed", BeforeBytes: len(text), AfterBytes: len(placeholder), Forecast: forecast, SavedTokens: saved})
+							edits = append(edits, trace.Event{Event: "sol.pack", Status: "packed", BeforeBytes: len(text), AfterBytes: len(placeholder), Forecast: forecast, SavedTokens: saved})
 						}
 					}
 				}
@@ -121,9 +123,13 @@ func (s *child) pack(ctx context.Context, forecast int) {
 			suffix += size
 		}
 	}
-	if edits > 0 {
+	if len(edits) > 0 {
 		if err := s.RefreshContext(); err != nil {
 			e.report(trace.Event{Event: "sol.pack", Status: "refresh_failed"})
+			return
+		}
+		for _, edit := range edits {
+			e.report(edit)
 		}
 	}
 }
