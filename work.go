@@ -300,7 +300,8 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 // Plan creation cannot mutate files. A failed replan leaves the current queue intact.
 func (w *work) propose(run context.Context, ctx sdk.Context, goal string) error {
 	old := w.record.Plan
-	prompt := `请只返回扁平的 JSON 任务数组，按依赖顺序，不要额外文字。每项格式 {"role":"developer-test","task":"目标与范围","check":"可验证的验收条件"}。仅独立文档收尾使用 docs-commit。每项描述最多 1536 字节，须能通过工具核实。用可选字段 require 指定必须成功的工具回执数组，read 为读取，change 为写或改文件，shell 为开发命令，commit 为文档提交。不要擅自安排提交。不要拆分同一交付的实现和测试。目标：
+	prompt := `结合你先前的调查细化交接方案。执行者看不到你的私有历史，任务中写清范围、关键依据、方案和验收条件，不要仅写“按上面建议”。若目标不明或有必须先决定的问题，只返回 {"clarify":"要向用户确认的具体问题"}。非阻塞待确认项标在相应任务中，不猜测缺失证据。
+否则只返回按依赖排序的扁平 JSON 任务数组，每项格式 {"role":"developer-test","task":"方案与范围","check":"可验证的验收条件","require":["change","shell"]}。开发测试负责实现并验证，独立文档和收尾核对交给 docs-commit。每项描述最多 1536 字节。require 按需指定成功工具回执，read 为查询，change 为写或改文件，shell 为开发命令，commit 仅限经用户授权的指定文档提交，不能提交源码。不要擅自安排提交。目标：
 ` + goal
 	if old.Current() != nil {
 		prompt += "\n根据已有进度只重排未完成部分：\n" + old.Display()
@@ -309,6 +310,13 @@ func (w *work) propose(run context.Context, ctx sdk.Context, goal string) error 
 	if err != nil {
 		w.forget(roles.Architect)
 		return err
+	}
+	if question := queue.Clarification(answer); question != "" {
+		command := "plan"
+		if old.Current() != nil {
+			command = "replan"
+		}
+		return fmt.Errorf("架构师待确认 · %s\n请用 /devflow %s <补充说明> 继续规划", cleanLine(question), command)
 	}
 	plan, err := queue.Decode(goal, answer)
 	if err != nil {

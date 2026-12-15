@@ -2,13 +2,14 @@
 package queue
 
 import (
-	"devflow/internal/roles"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"unicode/utf8"
+
+	"devflow/internal/roles"
 )
 
 type Phase string
@@ -86,6 +87,20 @@ func New(goal string, steps []Step) (Plan, error) {
 		p.Tasks = append(p.Tasks, Task{Step: s})
 	}
 	return p, nil
+}
+
+// Only architect proposals can ask a question. A hand-written queue must
+// still be an array, and a clarification must never become executable.
+func Clarification(answer string) string {
+	var q struct {
+		Clarify string `json:"clarify"`
+	}
+	dec := json.NewDecoder(strings.NewReader(unfence(answer)))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&q) != nil || dec.Decode(&struct{}{}) != io.EOF {
+		return ""
+	}
+	return Bound(strings.TrimSpace(q.Clarify))
 }
 
 func Decode(goal, answer string) (Plan, error) {

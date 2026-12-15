@@ -1,8 +1,9 @@
 package queue
 
 import (
-	"devflow/internal/roles"
 	"testing"
+
+	"devflow/internal/roles"
 )
 
 func TestEvidenceIsBoundToCurrentAttempt(t *testing.T) {
@@ -85,11 +86,48 @@ func TestAutomaticRoleSelection(t *testing.T) {
 		{"不要修改文件", ""},
 		{"planet", ""},
 	} {
-		if got := DetectRole(tc.text, roles.Docs); got != tc.want {
+		if got := Detect(tc.text, roles.Docs).Role; got != tc.want {
 			t.Errorf("%q: got %q, want %q", tc.text, got, tc.want)
 		}
 	}
-	if DetectRole("继续", "") != "" || Route("未明确类别的工作") != roles.Developer {
+	if Detect("继续", "").Role != "" || Route("未明确类别的工作").Role != roles.Developer {
 		t.Fatal("plain conversation must not inherit the explicit command fallback")
+	}
+}
+
+func TestHandoffIntent(t *testing.T) {
+	for _, text := range []string{
+		"嗯规划实现", "嗯，规划实现", "规划实现", "先规划，再实现登录", "规划一下并实现", "好的，按架构师的建议执行吧",
+		"按建议把该对接的都对接了，无法给出建议和缺少证据的先标记不要影响规划好的任务的执行，记住合适时机commit",
+		"按建议啦", "按建议做", "那就按照刚才的方案来吧", "按方案实现", "plan and implement caching",
+	} {
+		want := Intent{Role: roles.Architect, Plan: true}
+		if got := Detect(text, roles.Developer); got != want || Route(text) != want {
+			t.Errorf("%q = %+v", text, got)
+		}
+	}
+	for _, text := range []string{"规划实现方案", "规划实现了吗？", "按建议做了吗", "按建议实现，不要修改文件", "先规划，别实现", "看看项目还有什么要做的", "规划一下再实现？"} {
+		if got := Detect(text, roles.Developer); got != (Intent{Role: roles.Architect}) {
+			t.Errorf("%q = %+v", text, got)
+		}
+	}
+	for _, text := range []string{"好的", "谢谢\n嗯规划实现", "不要执行", "我刚才把「规划实现」当成了让我直接改代码"} {
+		if got := Detect(text, roles.Architect); got != (Intent{}) {
+			t.Errorf("%q = %+v", text, got)
+		}
+	}
+	if got := Detect("嗯，继续", ""); !got.Continue || got.Role != "" || Route("继续").Role != "" {
+		t.Fatal(got)
+	}
+}
+
+func TestPlanClarification(t *testing.T) {
+	if got := Clarification(`{"clarify":" 范围？ "}`); got != "范围？" {
+		t.Fatal(got)
+	}
+	for _, v := range []string{`{"clarify":"Q","role":"docs-commit"}`, `{"clarify":"Q"} []`, `[]`, `null`} {
+		if Clarification(v) != "" {
+			t.Fatal(v)
+		}
 	}
 }

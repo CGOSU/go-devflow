@@ -232,3 +232,69 @@ func TestDocsCommitOnlySelectedFiles(t *testing.T) {
 		t.Fatal("unrelated change committed or lost")
 	}
 }
+
+func TestAdviceCreatesReviewablePlan(t *testing.T) {
+	if os.Getenv("PIG_BIN") == "" {
+		t.Skip("set PIG_BIN")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example\n\ngo 1.26\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		history := fmt.Sprint(req.Messages)
+		switch calls.Add(1) {
+		case 1:
+			say(w, "ARCH_PRIVATE")
+		case 2:
+			if !strings.Contains(history, "ARCH_PRIVATE") || !strings.Contains(history, "clarify") || strings.Contains(fmt.Sprint(req.Tools), "flow_write") {
+				t.Error("planner lost context or had write access")
+			}
+			say(w, `{"clarify":"选哪些模块？"}`)
+		case 3:
+			if !strings.Contains(history, "选哪些模块") || !strings.Contains(history, "按建议") {
+				t.Error("clarification dropped")
+			}
+			say(w, `[{"role":"developer-test","task":"HANDOFF_A implement feature","check":"test feature","require":["change","shell"]},{"role":"docs-commit","task":"read example.go","check":"check summary","require":["read"]}]`)
+		case 4:
+			if !strings.Contains(history, "HANDOFF_A") || strings.Contains(history, "ARCH_PRIVATE") {
+				t.Error("plan or isolation lost")
+			}
+			invoke(w, "flow_write", map[string]any{"path": "example.go", "content": "package example\n", "then_run": map[string]string{"command": "go test ./..."}})
+		case 5:
+			say(w, `{"status":"complete","summary":"IMPLEMENTATION_OK"}`)
+		case 6:
+			if !strings.Contains(history, "IMPLEMENTATION_OK") || strings.Contains(history, "ARCH_PRIVATE") {
+				t.Error("missing or excessive handoff")
+			}
+			invoke(w, "read", map[string]string{"path": "example.go"})
+		case 7:
+			say(w, `{"status":"complete","summary":"REVIEW_OK"}`)
+		default:
+			t.Error("unexpected model request")
+			say(w, "bad")
+		}
+	}))
+	defer server.Close()
+	run, _ := host(t, dir, server.URL)
+	run("init", "init", "已创建")
+	run("investigate", "auto 看看项目", "ARCH_PRIVATE")
+	run("clarify", "auto 嗯规划实现", "选哪些模块")
+	run("plan", "auto 按建议把该对接的都对接了", "核对")
+	run("status", "status", "下一步  开发测试")
+	run("duplicate", "auto 嗯规划实现", "当前队列尚未完成")
+	if _, err := os.Stat(filepath.Join(dir, "example.go")); !os.IsNotExist(err) || calls.Load() != 3 {
+		t.Fatal("ran before review", err, calls.Load())
+	}
+	run("execute", "run", "REVIEW_OK")
+	if calls.Load() != 7 {
+		t.Fatal(calls.Load())
+	}
+}

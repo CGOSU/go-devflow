@@ -294,6 +294,17 @@ func (w *work) handle(run context.Context, ctx sdk.Context, action, body string,
 		return errors.New("检查点异常，已停止。请重新打开项目核对持久状态")
 	}
 	plan := &w.record.Plan
+	if action == "auto" {
+		intent := queue.Route(body)
+		switch {
+		case intent.Continue:
+			return errors.New("请用 /devflow status 核对队列后指定 run、next 或角色")
+		case intent.Plan:
+			action = "plan"
+		default:
+			action = string(intent.Role)
+		}
+	}
 	switch action {
 	case "share":
 		if plan.Current() != nil && plan.Current().Check != "" {
@@ -361,9 +372,6 @@ func (w *work) handle(run context.Context, ctx sdk.Context, action, body string,
 			return errors.New("当前工作流尚未完成，请查看 status")
 		}
 		role := roles.Role(action)
-		if action == "auto" {
-			role = queue.Route(body)
-		}
 		one, err := queue.New("", []queue.Step{{Role: role, Task: body}})
 		if err != nil {
 			return err

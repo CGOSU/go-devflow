@@ -43,16 +43,17 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 	}
 	handled := map[string]any{"action": "handled"}
 	if !c.gate.TryLock() {
-		if queue.DetectRole(text, "") == "" {
+		if intent := queue.Detect(text, ""); intent.Role == "" && !intent.Continue {
 			return nil, nil
 		}
 		ctx.Notify("DevFlow 正忙，未派发新任务", "warning")
 		return handled, nil
 	}
 	defer c.gate.Unlock()
-	role := queue.DetectRole(text, c.follow)
+	intent := queue.Detect(text, c.follow)
 	c.follow = ""
-	if role == "" {
+	pending := c.work != nil && c.work.record.Plan.Current() != nil
+	if intent.Role == "" && !(intent.Continue && pending) {
 		return nil, nil
 	}
 	// After accepting the task, even a failure must not replay it in the
@@ -61,16 +62,24 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 	if err != nil || !trusted {
 		return nil, nil
 	}
-	if c.work != nil && c.work.record.Plan.Current() != nil {
+	if pending {
+		if (intent.Continue || intent.Plan) && (c.work.record.Plan.Phase == queue.Ready || c.work.record.Plan.Phase == queue.Paused) {
+			ctx.Notify("已有交接计划。核对后用 /devflow next 执行一步，或用 /devflow run 执行剩余步骤。", "info")
+			return handled, nil
+		}
 		ctx.Notify("有未完成的队列，本次未派发。用 /devflow 查看当前步骤或结束工作流。", "warning")
 		return handled, nil
 	}
-	handoff := roles.Handoff{To: role}
+	handoff := roles.Handoff{To: intent.Role}
 	if c.work != nil {
 		handoff.From = c.work.lastHandoff().To
 	}
-	showRouteEntry(ctx, autoHeading(handoff)+"  "+text)
-	if err := c.dispatch(ctx, string(role), text, func(answer string) { showRouteEntry(ctx, answer) }); err != nil {
+	heading, action := autoHeading(handoff), string(intent.Role)
+	if intent.Plan {
+		heading, action = "› 交接规划  "+handoffLabel(handoff), "plan"
+	}
+	showRouteEntry(ctx, heading+"  "+text)
+	if err := c.dispatch(ctx, action, text, func(answer string) { showRouteEntry(ctx, answer) }); err != nil {
 		ctx.Notify("DevFlow · "+err.Error(), "error")
 	}
 	return handled, nil
