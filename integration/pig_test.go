@@ -178,7 +178,7 @@ func mustCacheDir(t *testing.T) string {
 	return dir
 }
 
-func host(t *testing.T, dir, url string) (func(string, string, string), func()) {
+func host(t *testing.T, dir, url string, withSkills ...bool) (func(string, string, string), func()) {
 	bin := os.Getenv("PIG_BIN")
 	if bin == "" {
 		t.Skip("set PIG_BIN to run the PiG integration test")
@@ -210,6 +210,13 @@ func host(t *testing.T, dir, url string) (func(string, string, string), func()) 
 	cmd.Args = append(cmd.Args, "-e", "builtin:codemode", "--tools", "read,grep,find,ls,edit,write,bash,codemode,devflow_dispatch")
 	cmd.Dir = dir
 	cmd.Env = []string{"HOME=" + dir, "DEVFLOW_STATE_DIR=" + filepath.Join(dir, "state"), "PATH=" + os.Getenv("PATH"), "TMPDIR=" + agent, "DEVFLOW_TRACE_DIR=" + logs, "GOCACHE=" + filepath.Join(mustCacheDir(t), "go-build"), "GOTOOLCHAIN=local", "GOPROXY=off", "GOMODCACHE=" + strings.TrimSpace(string(modules)), "PIG_OFFLINE=1", "PIG_CODING_AGENT_DIR=" + agent}
+	if len(withSkills) > 0 && withSkills[0] {
+		cmd.Args = slices.DeleteFunc(cmd.Args, func(arg string) bool { return arg == "--no-skills" })
+		cmd.Env = append(cmd.Env, "DEVFLOW_SKILL_CONFIG="+filepath.Join(dir, "guide"), "DEVFLOW_PROJECT_SKILLS=1", "DEVFLOW_KNOWLEDGE_DIR="+filepath.Join(dir, "kb"))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bin", "mise")); err == nil {
+		cmd.Env = append(cmd.Env, "PATH="+filepath.Join(dir, "bin")+":"+os.Getenv("PATH"))
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -257,7 +264,7 @@ func host(t *testing.T, dir, url string) (func(string, string, string), func()) 
 			var message string
 			_ = json.Unmarshal(e.Message, &message)
 			if e.Type == "extension_ui_request" && e.Method == "confirm" {
-				allow := strings.Contains(message, "fixture-approved") || strings.Contains(message, "fixture-docs-only") || strings.Contains(message, "go test") || strings.Contains(message, "恢复") || strings.Contains(message, "载入")
+				allow := strings.Contains(message, "mise run check:changed") || strings.Contains(message, "fixture-approved") || strings.Contains(message, "fixture-docs-only") || strings.Contains(message, "go test") || strings.Contains(message, "恢复") || strings.Contains(message, "载入")
 				if err := json.NewEncoder(in).Encode(map[string]any{"type": "extension_ui_response", "id": e.ID, "confirmed": allow}); err != nil {
 					t.Fatal(err)
 				}

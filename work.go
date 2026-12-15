@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"devflow/internal/policy"
@@ -103,6 +104,7 @@ func newWork(ctx sdk.Context, k scope, c policy.Config, active []string, runtime
 			for role, ref := range r.Snapshot.Slots {
 				if ref.Model != "" && ref.Model != c.Resolve(role, active, k.provider, k.model, k.thinking).Model {
 					delete(r.Snapshot.Slots, role)
+					delete(r.ProjectContext, role)
 				}
 			}
 			w.record = r
@@ -243,6 +245,7 @@ func (w *work) forget(r roles.Role) {
 	w.flow.Forget(r)
 	delete(w.children, r)
 	delete(w.record.Snapshot.Slots, r)
+	delete(w.record.ProjectContext, r)
 }
 
 func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text string) (string, error) {
@@ -275,6 +278,10 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 	} else {
 		ctx.SetStatus("devflow", label+" · "+w.progressBadge(queue.Running.Label())+" · "+p.Model)
 	}
+	hash := ""
+	if slices.Contains(p.Tools, "read") {
+		text, hash = w.prepareProject(ctx, r, text)
+	}
 	answer, err := w.flow.Run(run, r, text, func(role roles.Role, log *trace.Log) (roles.Session, error) {
 		session, err := w.openChild(ctx, role, w.key, p, log, w.dir, w.record.Snapshot.Slots[role])
 		if err != nil {
@@ -285,6 +292,12 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 	})
 	if ctx.Mode() == "tui" {
 		w.bar.finish(ctx, true, err)
+	}
+	if err == nil && hash != "" {
+		if w.record.ProjectContext == nil {
+			w.record.ProjectContext = map[roles.Role]string{}
+		}
+		w.record.ProjectContext[r] = hash
 	}
 	if err == nil && w.config.Persist {
 		ref, err := w.children[r].reference()
@@ -304,7 +317,7 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 func (w *work) propose(run context.Context, ctx sdk.Context, goal string) error {
 	old := w.record.Plan
 	prompt := `结合你先前的调查细化交接方案。执行者看不到你的私有历史，任务中写清范围、关键依据、方案和验收条件，不要仅写“按上面建议”。若目标不明或有必须先决定的问题，只返回 {"clarify":"要向用户确认的具体问题"}。非阻塞待确认项标在相应任务中，不猜测缺失证据。
-否则只返回按依赖排序的扁平 JSON 任务数组，每项格式 {"role":"developer-test","task":"方案与范围","check":"可验证的验收条件","require":["change","shell"]}。开发测试负责实现并验证，独立文档和收尾核对交给 docs-commit。每项描述最多 1536 字节。require 按需指定成功工具回执，read 为查询，change 为写或改文件，shell 为开发命令，commit 仅限经用户授权的指定文档或经开发步骤验收、验证并核对过的已跟踪文件提交。源码需先用 flow_edit 或 flow_write 修改，再单独运行测试或构建。不要擅自安排提交。目标：
+否则只返回按依赖排序的扁平 JSON 任务数组，每项格式 {"role":"developer-test","task":"方案与范围","check":"可验证的验收条件","require":["change","verify"]}。开发测试负责实现并验证，独立文档和收尾核对交给 docs-commit。每项描述最多 1536 字节。require 按需指定成功工具回执，read 为查询，change 为写或改文件，shell 为任意开发命令，verify 为修改后通过单条可识别测试或构建（包括 mise run check:changed、mise run test:api 等已定义检查，预览不算）。commit 仅限经用户授权的指定文档或经开发步骤验收、验证并核对过的已跟踪文件提交。源码需先用 flow_edit 或 flow_write 修改，再单独运行测试或构建。不要擅自安排提交。目标：
 ` + goal
 	if old.Current() != nil {
 		prompt += "\n根据已有进度只重排未完成部分：\n" + old.Display()
@@ -385,6 +398,10 @@ func (w *work) execute(run context.Context, ctx sdk.Context, single bool) (strin
 		} else {
 			session := w.children[task.Role]
 			evidence := session.evidence
+			if task.Check != "" && task.Role == roles.Developer && session.eff.files != nil && session.eff.files.verified {
+				evidence = append(evidence, "validation:flow_verify")
+				w.log.Write(trace.Event{Event: "verification.passed", Role: string(task.Role), Step: step})
+			}
 			if session.failedTool && task.Check != "" {
 				evidence = nil
 			}

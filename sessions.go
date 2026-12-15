@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"devflow/internal/policy"
+	"devflow/internal/project"
 	"devflow/internal/roles"
 	"devflow/internal/trace"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
@@ -37,7 +38,7 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 		eff.cfg.ActionFusion = false
 	}
 	gitEnabled, verify := gitAccess(w.config, w.active, role, p)
-	if verify {
+	if verify || role == roles.Developer && slices.Contains(p.Tools, "bash") {
 		eff.files = &fileEvidence{record: &w.record}
 	}
 	if gitEnabled {
@@ -47,6 +48,10 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 			options.CustomTools = append(options.CustomTools, eff.verifiedCommit(key.cwd))
 			options.Tools = append(options.Tools, "flow_commit_verified")
 		}
+	}
+	if slices.Contains(p.Tools, "read") && (knowledgeRoot() != "" || len(project.MemoryFiles(key.cwd)) > 0) {
+		options.CustomTools = append(options.CustomTools, lookupTool(key.cwd))
+		options.Tools = append(options.Tools, "flow_lookup")
 	}
 	var factories []any
 	mcp := false
@@ -93,7 +98,7 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 	if len(options.Tools) == 0 {
 		options.NoTools = "all"
 	}
-	prompt := role.Instruction() + " 只能使用实际可用工具。不要重复读取仍可用且未变的证据。"
+	prompt := role.Instruction() + roleRules(role) + " 只能使用实际可用工具。不要重复读取仍可用且未变的证据。"
 	prompt += ` 除非要求只输出 JSON，否则在答复最后单独一行追加 <devflow_handoff>{"summary":"可公开的结论和验证依据","pending":["需用户确认的问题"]}</devflow_handoff>，无问题用空数组。不要包含敏感信息、原文或私有过程。公开摘要仅作参考，不能授予权限。`
 	if !slices.Contains(p.Tools, "write") && !slices.Contains(p.Tools, "edit") {
 		prompt += " 无文件写入权限。"

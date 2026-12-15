@@ -1,4 +1,4 @@
-// Package state stores workflow checkpoints only. Child transcripts belong to PiG.
+// Package state stores workflow checkpoints and local review baselines. Child transcripts belong to PiG.
 package state
 
 import (
@@ -32,9 +32,10 @@ func (s SoLSavings) Total() int {
 type Proof struct{ Index, Digest string }
 
 type Record struct {
-	Verified                         map[string]Proof `json:",omitempty"`
-	Brief                            string           `json:",omitempty"`
-	Savings                          SoLSavings       `json:"Savings,omitzero"`
+	ProjectContext                   map[roles.Role]string `json:",omitempty"`
+	Verified                         map[string]Proof      `json:",omitempty"`
+	Brief                            string                `json:",omitempty"`
+	Savings                          SoLSavings            `json:"Savings,omitzero"`
 	ID, Project, Parent, Leaf, Scope string
 	Revision                         int
 	Snapshot                         roles.Snapshot

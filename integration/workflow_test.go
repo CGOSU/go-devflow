@@ -308,6 +308,13 @@ func TestAdviceCreatesReviewablePlan(t *testing.T) {
 
 func TestVerifiedBatches(t *testing.T) {
 	dir, git, put := gitFixture(t)
+	if err := os.Mkdir(filepath.Join(dir, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	put("mise.toml", "[tasks.'check:changed']\nhide=true\nrun='go test ./...'\n")
+	if err := os.WriteFile(filepath.Join(dir, "bin", "mise"), []byte("#!/bin/sh\n[ \"$*\" = \"run check:changed\" ] || exit 1\nexec go test ./...\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	put("go.mod", "module example\n\ngo 1.26\n")
 	put("verify_test.go", "package example\nimport \"testing\"\nfunc TestExample(t *testing.T){}\n")
 	files := []string{"a.go", "b.go", "dirty.go", "late.go"}
@@ -337,7 +344,7 @@ func TestVerifiedBatches(t *testing.T) {
 		case 1, 2, 3, 4:
 			invoke(w, "flow_edit", map[string]any{"path": files[n-1], "edits": []any{map[string]string{"oldText": "package example", "newText": "package example\n// checked"}}})
 		case 5:
-			invoke(w, "flow_bash", map[string]string{"command": "go test ./..."})
+			invoke(w, "flow_bash", map[string]string{"command": "mise run check:changed"})
 		case 6:
 			say(w, `{"status":"complete","summary":"tests ok"}`)
 		case 7:
@@ -369,7 +376,7 @@ func TestVerifiedBatches(t *testing.T) {
 	defer server.Close()
 	run, _ := host(t, dir, server.URL)
 	run("init", "init", "已创建")
-	run("queue", `queue [{"role":"developer-test","task":"edit","check":"tests","require":["change","shell"]},{"role":"docs-commit","task":"review commit","check":"two","require":["read","commit"]}]`, "核对")
+	run("queue", `queue [{"role":"developer-test","task":"edit","check":"tests","require":["change","verify"]},{"role":"docs-commit","task":"review commit","check":"two","require":["read","commit"]}]`, "核对")
 	run("next", "next", "tests ok")
 	put("late.go", "package example\n// new user edit\n")
 	run("docs", "run", "two batches")

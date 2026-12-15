@@ -65,19 +65,19 @@ func (p *controlPanel) nav(width int) string {
 	if p.section != "" {
 		return p.emphasis(cleanLine(p.section))
 	}
-	names := []string{"操作", "任务", "角色", "恢复"}
+	names := []string{"操作", "任务", "角色", "工程", "技能", "恢复"}
 	if p.detail != "" {
 		return p.emphasis(names[p.tab]) + p.quiet("  /  详情")
 	}
-	if width < 21 {
+	if width < 31 {
 		return p.emphasis(names[p.tab]) + p.quiet("   ← →")
 	}
 	gap := "  "
-	if width < 30 {
+	if width < 46 {
 		gap = " "
 	}
 	for i, name := range names {
-		if width < 27 {
+		if width < 41 {
 			if i == p.tab {
 				names[i] = p.emphasis("[" + name + "]")
 			} else {
@@ -238,6 +238,8 @@ func (p *controlPanel) row(item panelItem, width int, selected bool) string {
 			label = cell(label, 13)
 		}
 		return cursor + pair(p.quiet(label)+main(value), meta, w)
+	case p.tab == projectTab || p.tab == skillsTab:
+		return cursor + pair(main(label), p.quiet(meta), w)
 	case p.tab == resumeTab:
 		if w < 45 {
 			label = ""
@@ -270,6 +272,8 @@ func (p *controlPanel) hint(width int, item panelItem) string {
 			return item.value
 		}
 		return "模型来源  " + item.hint
+	case projectTab, skillsTab:
+		return item.hint
 	case resumeTab:
 		return "编号  " + item.hint
 	}
@@ -293,7 +297,7 @@ func (p *controlPanel) bodyHeight(width int) int {
 	if p.roleMessage != "" || p.locked {
 		roles++
 	}
-	return min(11, max(3, actions, tasks, roles, len(p.tabs[resumeTab])+1))
+	return min(11, max(3, actions, tasks, roles, len(p.tabs[projectTab])+1, len(p.tabs[skillsTab])+1, len(p.tabs[resumeTab])+1))
 }
 
 func (p *controlPanel) Render(width int) []string {

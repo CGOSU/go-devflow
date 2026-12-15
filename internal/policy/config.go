@@ -194,9 +194,29 @@ func Effort(r roles.Role, setting, task string) string {
 	case roles.Docs:
 		return "low"
 	}
+	if FastPath(task) {
+		return "low"
+	}
 	t := strings.ToLower(task)
 	if strings.Contains(t, "重构") || strings.Contains(t, "refactor") || strings.Contains(t, "并发") || len([]rune(t)) > 400 {
 		return "high"
 	}
 	return "medium"
+}
+
+func FastPath(task string) bool {
+	if len([]rune(task)) > 100 || strings.ContainsAny(task, "\r\n") {
+		return false
+	}
+	for _, s := range []string{"行为", "测试", "交互", "布局", "视觉", "样式", "接口", "重构", "权限", "数据库", "校验", "逻辑", "配置", "无障碍", "流程"} {
+		if strings.Contains(task, s) {
+			return false
+		}
+	}
+	for _, s := range []string{"文案", "错别字", "拼写", "展示常量", "机械改名"} {
+		if strings.Contains(task, s) {
+			return true
+		}
+	}
+	return false
 }

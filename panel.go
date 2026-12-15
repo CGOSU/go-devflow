@@ -26,6 +26,8 @@ const (
 	actionsTab = iota
 	tasksTab
 	rolesTab
+	projectTab
+	skillsTab
 	resumeTab
 	tabCount
 )
@@ -102,6 +104,7 @@ func (c *controller) panelSnapshot(ctx sdk.Context) (*controlPanel, policy.Confi
 				p.actions(c.work)
 			}
 			p.setRoles(effective, active, key.provider, key.model)
+			p.resources(ctx.Cwd(), inventory(ctx), key.model != "")
 			for i, item := range p.tabs[rolesTab] {
 				before, after := cfg.Roles[item.role], effective.Roles[item.role]
 				if before.Model != after.Model || before.Thinking != after.Thinking {

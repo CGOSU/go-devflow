@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"devflow/internal/project"
 	"devflow/internal/roles"
 	"devflow/internal/state"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
@@ -17,11 +18,13 @@ import (
 // can publish it to the persistent workflow record.
 type fileEvidence struct {
 	mu                         sync.Mutex
+	verified                   bool
 	record                     *state.Record
 	changed, checked, reviewed map[string]state.Proof
 }
 
 func (f *fileEvidence) reset() {
+	f.verified = false
 	f.changed = map[string]state.Proof{}
 	f.checked = map[string]state.Proof{}
 	f.reviewed = map[string]state.Proof{}
@@ -68,6 +71,7 @@ func (f *fileEvidence) before(ctx sdk.Context, path string) func(bool) {
 		delete(f.record.Verified, name)
 		delete(f.changed, name)
 		clear(f.checked)
+		f.verified = false
 		if !ok || err != nil {
 			return
 		}
@@ -80,15 +84,34 @@ func (f *fileEvidence) before(ctx sdk.Context, path string) func(bool) {
 
 var verification = regexp.MustCompile(`^(go (test|build|vet)|cargo (test|build|check)|python3? -m (pytest|unittest)|pytest|npm (run )?(test|build)|pnpm (run )?(test|build|typecheck)|yarn (test|build)|tsc|mvn (test|verify)|gradle (test|build)|make (test|check))(\s|$)`)
 
+func directCheck(command string) bool {
+	if !verification.MatchString(command) || strings.ContainsAny(command, ";&|\n\r`$<>") {
+		return false
+	}
+	for _, arg := range strings.Fields(command) {
+		arg, _, _ = strings.Cut(arg, "=")
+		switch arg {
+		case "--help", "--dry-run", "-h", "-n", "-list", "--version", "--preview", "--collect-only":
+			return false
+		}
+	}
+	return true
+}
+
 func (f *fileEvidence) validate(ctx sdk.Context, command string) {
 	if f == nil {
 		return
 	}
 	command = strings.TrimSpace(command)
-	if !verification.MatchString(command) || strings.ContainsAny(command, ";&|\n`$<>") {
+	covers, mise := project.MiseCheck(ctx.Cwd(), command)
+	if !mise && !directCheck(command) {
 		return
 	}
+	f.verified = true
 	for name, p := range f.changed {
+		if mise && !covers(name) {
+			continue
+		}
 		if got, ok := proof(ctx, name); ok && got == p {
 			f.checked[name] = p
 		}

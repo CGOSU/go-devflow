@@ -79,11 +79,11 @@ func New(goal string, steps []Step) (Plan, error) {
 		}
 		for _, need := range s.Require {
 			switch need {
-			case "read", "change", "shell", "commit":
+			case "read", "change", "shell", "verify", "commit":
 			default:
 				return Plan{}, fmt.Errorf("未知回执类型 %q", need)
 			}
-			if need == "shell" && s.Role != roles.Developer || need == "commit" && s.Role != roles.Docs {
+			if (need == "shell" || need == "verify") && s.Role != roles.Developer || need == "commit" && s.Role != roles.Docs {
 				return Plan{}, errors.New("角色无法提供指定回执")
 			}
 		}
@@ -209,11 +209,15 @@ func hasReceipt(kind string, evidence []string) bool {
 		}
 		switch kind {
 		case "read":
-			if name == "read" || name == "grep" || name == "find" || name == "ls" || name == "flow_git" {
+			if name == "read" || name == "grep" || name == "find" || name == "ls" || name == "flow_git" || name == "flow_lookup" {
 				return true
 			}
 		case "change":
 			if name == "flow_edit" || name == "flow_write" {
+				return true
+			}
+		case "verify":
+			if name == "flow_verify" {
 				return true
 			}
 		case "shell":

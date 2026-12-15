@@ -21,24 +21,26 @@ import (
 
 const help = `DevFlow · /devflow init | panel | list | status | reset | stop
 /devflow auto <任务> | architect <调查> | developer-test <开发> | docs-commit <文档>
+/devflow project [configure] | skills [sync|ack] | memory <关键词> | knowledge <关键词>
 /devflow share <公共信息> | plan <目标> | queue <JSON 数组> | run | next
 /devflow resume <编号> | continue | retry --confirm-unknown | replan <新约束>`
 
 type scope struct{ parent, cwd, provider, model, thinking, tools, config string }
 
 type controller struct {
-	bar       statusBar
-	gate      sync.Mutex
-	mu        sync.Mutex
-	cancel    context.CancelFunc
-	runtime   string
-	scope     scope
-	flow      *roles.Workflow
-	work      *work
-	draft     *roleDraft
-	follow    roles.Role
-	delegated bool
-	routeLog  *trace.Log
+	bar          statusBar
+	gate         sync.Mutex
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	runtime      string
+	scope        scope
+	flow         *roles.Workflow
+	work         *work
+	draft        *roleDraft
+	follow       roles.Role
+	delegated    bool
+	routeLog     *trace.Log
+	skillPreview string
 }
 
 func Extension() *sdk.Extension {
@@ -84,6 +86,7 @@ func (c *controller) reset() {
 		c.work.release()
 	}
 	c.follow = ""
+	c.skillPreview = ""
 	c.flow = nil
 	c.work = nil
 }
@@ -168,6 +171,12 @@ func (c *controller) dispatch(ctx sdk.Context, action, body string, route trace.
 	}
 	if !trusted {
 		return errors.New("请先在 PiG 信任当前项目")
+	}
+	if action == "memory" || action == "knowledge" {
+		return c.memoryCommand(ctx, action, body, reply)
+	}
+	if action == "skills" || action == "project" {
+		return c.resources(ctx, action, body, reply)
 	}
 	if action == "list" {
 		recent, err := state.RecentFor(ctx.Cwd())

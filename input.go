@@ -51,6 +51,17 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 		return handled, nil
 	}
 	defer c.gate.Unlock()
+	switch text {
+	case "配置项目", "配置本项目", "检查配置", "仅检查配置":
+		action := ""
+		if strings.HasPrefix(text, "配置") {
+			action = "configure"
+		}
+		if err := c.dispatch(ctx, "project", action, trace.Event{Status: "rules"}, func(answer string) { showRouteEntry(ctx, answer) }); err != nil {
+			ctx.Notify(err.Error(), "error")
+		}
+		return handled, nil
+	}
 	intent := queue.Detect(text, c.follow)
 	c.follow = ""
 	pending := c.work != nil && c.work.record.Plan.Current() != nil
