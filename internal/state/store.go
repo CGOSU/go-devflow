@@ -29,8 +29,12 @@ func (s SoLSavings) Total() int {
 	return s.Packed + s.Reduced + s.Compacted
 }
 
+type Proof struct{ Index, Digest string }
+
 type Record struct {
-	Savings                          SoLSavings `json:"Savings,omitzero"`
+	Verified                         map[string]Proof `json:",omitempty"`
+	Brief                            string           `json:",omitempty"`
+	Savings                          SoLSavings       `json:"Savings,omitzero"`
 	ID, Project, Parent, Leaf, Scope string
 	Revision                         int
 	Snapshot                         roles.Snapshot

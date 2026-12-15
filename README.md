@@ -7,13 +7,13 @@ DevFlow 是 PiG 的 Go 扩展。每个工作流按角色复用三个 PiG 子会�
 从可信项目目录启动独立发行版。下面的命令显式启用 PiG 内置 CodeMode 和常用工具。把可执行文件路径换成本机路径。
 
 ```sh
-/Users/cgosu/code/Go/devflow/dist/devflow -e builtin:codemode --tools read,grep,find,ls,edit,write,bash,codemode
+/Users/cgosu/code/Go/devflow/dist/devflow -e builtin:codemode --tools read,grep,find,ls,edit,write,bash,codemode,devflow_dispatch
 ```
 
 也可以用 PiG 0.9.0 从源码加载，首次编译需要 Go 1.27 和模块依赖。
 
 ```sh
-pig -e /Users/cgosu/code/Go/devflow -e builtin:codemode --tools read,grep,find,ls,edit,write,bash,codemode
+pig -e /Users/cgosu/code/Go/devflow -e builtin:codemode --tools read,grep,find,ls,edit,write,bash,codemode,devflow_dispatch
 ```
 
 在宿主里选好模型并确认项目信任。模型调用可能产生费用。首次使用建议在临时项目体验以下流程。已有 `.devflow.json` 时先核对文件并跳过第一行。
@@ -31,7 +31,7 @@ pig -e /Users/cgosu/code/Go/devflow -e builtin:codemode --tools read,grep,find,l
 
 ## 自动选角
 
-在可信项目的 PiG 交互终端里直接输入任务即可。DevFlow 只看首行的中英文动作和对象，不额外调用分类模型。每条输入最多派发一次。角色切换沿用已有的模型、工具权限和独立历史。要修改文件，请先初始化项目。
+在可信项目的 PiG 交互终端里直接输入任务即可。DevFlow 优先用首行规则识别任务，已命中规则的请求和普通问候都跳过分类。每条输入最多派发一次。角色切换沿用已有的模型、工具权限和独立历史。要修改文件，请先初始化项目。
 
 | 直接输入 | 实际处理 |
 | --- | --- |
@@ -43,11 +43,15 @@ pig -e /Users/cgosu/code/Go/devflow -e builtin:codemode --tools read,grep,find,l
 | 继续 | 紧接单项任务时沿用该角色。已有待执行计划时提示核对，不会转到主会话或自动开工 |
 | 再审查一下登录流程 | 切回架构师并复用其会话 |
 
-看到「交接规划」时，架构师会把调查依据、实现范围和验收要求写进任务。缺少关键决定时，按提示用 `/devflow plan <补充说明>` 回答。核对任务后用 `/devflow next` 执行一步，或用 `/devflow run` 执行剩余步骤。后续角色只接收自己的任务和已完成步骤的摘要。文档角色可以核对开发结果，Git 权限仍限逐次确认的指定文档。
+看到「交接规划」时，架构师会把调查依据、实现范围和验收要求写进任务。缺少关键决定时，按提示用 `/devflow plan <补充说明>` 回答。核对任务后用 `/devflow next` 执行一步，或用 `/devflow run` 执行剩余步骤。后续角色只接收自己的任务和已完成步骤的摘要。文档角色可以核对开发结果并按下面的提交规则收尾。
 
-没匹配到的对话、图片、斜杠命令、Shell 输入和主会话流式追加由 PiG 处理。RPC 和非交互模式继续使用显式命令。可用 `/devflow architect`、`/devflow developer-test`、`/devflow docs-commit` 指定角色。有未完成队列时不插入新任务，先用 `/devflow` 查看和处理队列。
+规则未覆盖但带任务意图的短句（如“刚才那个接口也弄一下”）会调用一次无工具分类，默认沿用主模型。仅发送首行（最多 384 字节）和上次角色标识，跳过常见敏感格式。可在 `.devflow.json` 顶层设置 `"routingModel": "provider/model"` 或 `"routingModel": "off"`。分类请求设 32 个输出 token、4 秒超时、零重试。结果只能引导调查、生成待审计划或回到主会话。失败时交给只读主会话。分类可能产生模型费用。
 
-自动派发的输入和答复通过 PiG 自定义条目显示，随主会话的存储设置保存，不进入主模型的消息列表。不同角色不会自动看到彼此的单项问答。跨角色约束用 `/devflow share` 共享，需要拆成多步并传递验收摘要时使用 `/devflow plan`。
+主模型仅能调用 read、grep、find、ls 和 `devflow_dispatch`。派发工具可查状态，或每轮在同一工作流内派发一次角色或计划。主模型请求派发可写角色时先确认，不能通过该工具运行、重排或重试队列。用户自己输入的 Shell 命令仍按 PiG 规则处理。RPC 客户端需响应 `extension_ui_request` 的 confirm，等待时可查看授权事件。
+
+没匹配到的对话、图片、斜杠命令、Shell 输入和主会话流式追加由 PiG 处理。RPC 和非交互模式支持显式命令和主模型派发。可用 `/devflow architect`、`/devflow developer-test`、`/devflow docs-commit` 指定角色。有未完成队列时不插入新任务，先用 `/devflow` 查看和处理队列。
+
+自动派发的输入和答复通过 PiG 自定义条目显示，随主会话的存储设置保存，不进入主模型的消息列表。单项答复只提取末尾结构化的公开结论和待确认问题，模型未给出有效标记时保留私有答复。跨角色约束用 `/devflow share` 共享，需要拆成多步并传递验收摘要时使用 `/devflow plan`。
 
 ## 控制中心
 
@@ -95,13 +99,16 @@ PiG 0.9.0 原生栏显示 token 用量和缓存命中率。DevFlow 通过事件�
 
 | 角色 | 初始化后的权限 |
 | --- | --- |
-| `architect` | 调查、规划、审阅。只允许 read、grep、find、ls 和受限的 architect_codemode |
+| `architect` | 调查、规划、审阅。只允许 read、grep、find、ls、受限的 architect_codemode 和 flow_git |
 | `developer-test` | 开发与验证。可读、编辑、写文件，使用 PiG CodeMode，每条 Shell 命令须确认 |
-| `docs-commit` | 文档与提交。可读，使用只读脚本，只写 md、mdx、rst、txt、adoc。bash 权限在此角色只提供逐次确认的指定文档提交 |
+| `docs-commit` | 文档与提交。可读，使用只读脚本，只写 md、mdx、rst、txt、adoc。可用 flow_git 核对变更，bash 权限只用于逐批确认提交指定文档或已验收文件 |
 
+- 持久化项目或启用 CodeMode 的角色在宿主开放 bash、角色允许 read 时，架构师和文档角色可用 `flow_git` 查状态、工作区差异、暂存差异和最近 12 笔提交，限制输出 32 KiB。
+- 文档角色用 `flow_commit_verified` 提交源码时，只接收当前工作流已验收开发步骤通过 flow_edit 或 flow_write 修改的文件。首次修改前须已跟踪且干净，修改后须通过单条可识别的测试或构建命令（如 `go test ./...`、`pnpm test`）。组合命令、仅通过 Shell 修改、新文件及已有未提交改动均不取得凭证。命令通过不能保证测试覆盖了每个文件。
+- 先在同一次文档任务用 `flow_git` 的 diff 显式列出文件，再指定路径和说明分批提交。每批单独确认，批准后重查内容、文件模式和索引，使用 `git commit --only` 保留无关暂存。提交不会触发 DevFlow 推送。
 - 配置的 `roles.<角色>.tools` 使用宿主工具名。写入工具在子会话内显示为 `flow_edit` 和 `flow_write`。只允许项目内普通文件，拒绝隐藏路径、符号链接、多重硬链接和 AGENTS.md、CLAUDE.md。文档提交使用 Git 的显式路径和 `--only`，提交前请核对这些文件里已有的改动。
 - 架构和文档脚本仅暴露已授权的本地查询工具。单次脚本限制为 60 秒、64 MiB、256 次查询、8 KiB 文本输出。开发角色可在 tools 中逐项加入宿主已启用的 `mcp__server__tool`。默认不启用 MCP。
-- 工具限制用于可信项目内的职责分工。读取工具有本机用户的读取权限。批准 Shell、Git 钩子或外部 MCP 工具可能影响项目目录以外的数据。主会话权限不受子会话配置限制。
+- 工具限制用于可信项目内的职责分工。读取工具有本机用户的读取权限。批准 Shell、Git 钩子或外部 MCP 工具可能影响项目目录以外的数据。开发角色会拦截常见的嵌套 RPC 启动和直接提交、推送写法。获批的通用 Shell 仍可运行任意脚本。
 - 顶层 `model` 可统一指定 `provider/model`，优先于角色的 `model`，都省略时沿用宿主模型。角色的 `thinking` 可选 off、minimal、low、medium、high、xhigh、max、auto，省略时继承宿主。auto 按角色和任务特征选择，实际等级以 PiG 支持为准。
 - 配置、父会话、模型、推理等级或启用的工具变更后，旧权限范围内的工作流不能直接继续。请勿在多个客户端之间共享同一个扩展实例。
 
@@ -142,7 +149,7 @@ PiG 0.9.0 原生栏显示 token 用量和缓存命中率。DevFlow 通过事件�
 | 命令 | 行为 |
 | --- | --- |
 | `/devflow auto <任务>` | 同样区分单角色和交接规划。单独输入“继续”时提示指定操作，其余未匹配任务默认交给开发测试 |
-| `/devflow architect <任务>` 等 | 直接指定三个角色之一。单次任务返回原答复，不自动向其他角色转发 |
+| `/devflow architect <任务>` 等 | 直接指定三个角色之一。单次任务返回答复，仅转发明确标记的公开摘要 |
 | `/devflow share <信息>` | 追加公共约束。每个角色下次仅收到未消费的部分 |
 | `/devflow plan <目标>`、`replan <约束>` | 生成队列，或保留已完成步骤并重排后续任务 |
 | `/devflow queue <JSON 数组>` | 手工录入计划，省去规划模型调用 |
@@ -160,7 +167,7 @@ PiG 0.9.0 原生栏显示 token 用量和缓存命中率。DevFlow 通过事件�
 /devflow queue [{"role":"developer-test","task":"修复空输入并补测试","check":"相关测试通过","require":["change","shell"]},{"role":"docs-commit","task":"在 README 补充空输入示例","check":"示例与实际行为一致","require":["change"]}]
 ```
 
-计划最多 32 步，每步须有验收条件。只有执行者返回 complete、非空摘要、至少一次成功工具调用、无工具错误且满足指定回执时才推进。可要求 read、change、shell、commit。回执证明某类工具成功执行，业务正确性仍依赖测试和审阅。单次手动任务不经过计划验收。
+计划最多 32 步，每步须有验收条件。只有执行者返回 complete、无待确认项、非空摘要、至少一次成功工具调用、无工具错误且满足指定回执时才推进。可要求 read、change、shell、commit。回执证明某类工具成功执行，业务正确性仍依赖测试和审阅。单次手动任务不经过计划验收。单项答复有待确认问题或工具失败时显示「需核对」，不会自动重试。
 
 完成的计划步骤自动共享最多 1536 字节的摘要，来源角色跳过自己的摘要。公共内容累计上限 64 KiB，接收计划时预留交接空间。同角色复用历史但仍可能按需重读文件。进程内每个角色最多跟踪 64 个原生 read 路径的大小和修改时间，变化时追加提醒。此检查无法发现保持大小和时间戳不变的内容替换，重启后不保留文件索引。
 
@@ -178,6 +185,7 @@ export DEVFLOW_TRACE_DIR="$HOME/.local/state/devflow/traces"
 
 每次运行按工作流写 JSONL，2 MiB 轮转并保留一份 .1。日志失败不阻断任务。无需分析服务，DevFlow 不会把日志注入提示词。
 
+- `route.decision` 记录规则、语义分类或原生派发来源，`workflow.reused` 记录复用。`authorization.wait` 到 `authorization.end` 是等待授权的时间，结果为 approved 或 denied。工作流创建前的事件按 runtimeId 关联。
 - 用 workflowId 跨恢复关联工作流，用 runtimeId 和 seq 确定一次运行内的顺序。step、attempt、taskId、handoffId 将队列和角色交接关联起来。
 - sessionKey、sessionReused、fromCursor、toCursor 表示会话和增量范围。context.stale_read 标记文件过期提示。原生 read 的 fileKey、textKey 是单份运行日志内的带密钥指纹。不会为计算指纹重新读文件。
 - turn.start 和 assistant.end 通过任务内 requestId 关联。首段文字延迟、工具耗时、上下文用量、重试与压缩事件用于定位开销。usage 按 PiG 报告记录 input、output、cacheRead、cacheWrite，不能据此直接判定缓存未命中的原因。

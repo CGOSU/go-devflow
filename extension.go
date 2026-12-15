@@ -15,6 +15,7 @@ import (
 	"devflow/internal/queue"
 	"devflow/internal/roles"
 	"devflow/internal/state"
+	"devflow/internal/trace"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
@@ -26,22 +27,25 @@ const help = `DevFlow · /devflow init | panel | list | status | reset | stop
 type scope struct{ parent, cwd, provider, model, thinking, tools, config string }
 
 type controller struct {
-	bar     statusBar
-	gate    sync.Mutex
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	runtime string
-	scope   scope
-	flow    *roles.Workflow
-	work    *work
-	draft   *roleDraft
-	follow  roles.Role
+	bar       statusBar
+	gate      sync.Mutex
+	mu        sync.Mutex
+	cancel    context.CancelFunc
+	runtime   string
+	scope     scope
+	flow      *roles.Workflow
+	work      *work
+	draft     *roleDraft
+	follow    roles.Role
+	delegated bool
+	routeLog  *trace.Log
 }
 
 func Extension() *sdk.Extension {
 	e := sdk.New("devflow")
 	c := &controller{runtime: rand.Text()}
 	c.bar.register(e)
+	c.registerCoordinator(e)
 	e.OnEvent("input", c.input)
 	e.EntryRenderer(routeEntry, renderRouteEntry)
 	e.Command("devflow", "角色会话、任务编排和检查点", func(ctx sdk.Context, args string) error {
@@ -104,10 +108,10 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		return roles.ErrBusy
 	}
 	defer c.gate.Unlock()
-	return c.dispatch(ctx, action, body, func(answer string) { ctx.Notify(answer, "info") })
+	return c.dispatch(ctx, action, body, trace.Event{Status: "command"}, func(answer string) { ctx.Notify(answer, "info") })
 }
 
-func (c *controller) dispatch(ctx sdk.Context, action, body string, reply func(string)) error {
+func (c *controller) dispatch(ctx sdk.Context, action, body string, route trace.Event, reply func(string)) error {
 	if (action == "" || action == "panel") && ctx.Mode() == "tui" && ctx.HasUI() {
 		var err error
 		action, body, err = c.openPanel(ctx)
@@ -222,6 +226,8 @@ func (c *controller) dispatch(ctx sdk.Context, action, body string, reply func(s
 		c.scope = key
 	} else if !c.matches(key) {
 		return errors.New("宿主范围或配置已变化，核对后使用 /devflow reset")
+	} else {
+		c.recordRoute(trace.Event{Event: "workflow.reused"})
 	}
 	w := c.work
 	if action == "resume" {
@@ -247,6 +253,11 @@ func (c *controller) dispatch(ctx sdk.Context, action, body string, reply func(s
 		case <-run.Done():
 		}
 	}()
+	if action == "plan" || action == "replan" || action == "auto" || roles.Role(action).Instruction() != "" {
+		route.Event = "route.decision"
+		route.Role = action
+		w.log.Write(route)
+	}
 	err = w.handle(run, ctx, action, body, reply)
 	if action != "share" {
 		c.follow = ""
@@ -283,7 +294,7 @@ func hostScope(ctx sdk.Context) (scope, policy.Config, []string, error) {
 	if err != nil {
 		return k, config, nil, err
 	}
-	active := slices.Clone(tools)
+	active := slices.DeleteFunc(slices.Clone(tools), func(name string) bool { return name == dispatchTool })
 	slices.Sort(active)
 	k.tools = strings.Join(active, ",")
 	return k, config, active, nil
@@ -353,6 +364,7 @@ func (w *work) handle(run context.Context, ctx sdk.Context, action, body string,
 				return err
 			}
 			*plan = proposed
+			w.record.Brief = ""
 		} else {
 			if err := w.propose(run, ctx, body); err != nil {
 				// Even a rejected proposal may have advanced the architect transcript.
@@ -365,13 +377,16 @@ func (w *work) handle(run context.Context, ctx sdk.Context, action, body string,
 		if err := w.save(ctx); err != nil {
 			return err
 		}
-		ctx.Notify(plan.Display()+"\n核对后使用 /devflow run 或 next", "info")
+		reply(plan.Display() + "\n核对后使用 /devflow run 或 next")
 		return nil
 	default:
 		if plan.Current() != nil {
 			return errors.New("当前工作流尚未完成，请查看 status")
 		}
 		role := roles.Role(action)
+		if err := w.flow.CheckSpace(handoffBudget); err != nil {
+			return err
+		}
 		one, err := queue.New("", []queue.Step{{Role: role, Task: body}})
 		if err != nil {
 			return err

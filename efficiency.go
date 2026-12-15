@@ -14,6 +14,8 @@ import (
 // Each instance belongs to a single role session, including across multiple
 // prompts. Never attach a global context handler to the parent conversation.
 type efficiency struct {
+	files                        *fileEvidence
+	bar                          *statusBar
 	savings                      *savingsMeter
 	cfg                          sol.Config
 	emit                         func(trace.Event)

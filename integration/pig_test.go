@@ -207,7 +207,7 @@ func host(t *testing.T, dir, url string) (func(string, string, string), func()) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd.Args = append(cmd.Args, "-e", "builtin:codemode", "--tools", "read,grep,find,ls,edit,write,bash,codemode")
+	cmd.Args = append(cmd.Args, "-e", "builtin:codemode", "--tools", "read,grep,find,ls,edit,write,bash,codemode,devflow_dispatch")
 	cmd.Dir = dir
 	cmd.Env = []string{"HOME=" + dir, "DEVFLOW_STATE_DIR=" + filepath.Join(dir, "state"), "PATH=" + os.Getenv("PATH"), "TMPDIR=" + agent, "DEVFLOW_TRACE_DIR=" + logs, "GOCACHE=" + filepath.Join(mustCacheDir(t), "go-build"), "GOTOOLCHAIN=local", "GOPROXY=off", "GOMODCACHE=" + strings.TrimSpace(string(modules)), "PIG_OFFLINE=1", "PIG_CODING_AGENT_DIR=" + agent}
 	in, err := cmd.StdinPipe()
@@ -236,27 +236,38 @@ func host(t *testing.T, dir, url string) (func(string, string, string), func()) 
 	lines.Buffer(nil, 1<<20)
 	run := func(id, task, expect string) {
 		t.Helper()
-		if err := json.NewEncoder(in).Encode(map[string]string{"type": "prompt", "id": id, "message": "/devflow " + task}); err != nil {
+		message, parent := strings.CutPrefix(task, "@parent ")
+		if !parent {
+			message = "/devflow " + task
+		}
+		if err := json.NewEncoder(in).Encode(map[string]string{"type": "prompt", "id": id, "message": message}); err != nil {
 			t.Fatal(err)
 		}
 		notified, responded := false, false
 		for lines.Scan() {
 			var e struct {
-				Type, ID, Method, Message, Error string
-				Success                          bool
+				Type, ID, Method, Error string
+				Message                 json.RawMessage
+				Success                 bool
 			}
 			if err := json.Unmarshal(lines.Bytes(), &e); err != nil {
+
 				t.Fatal(err)
 			}
+			var message string
+			_ = json.Unmarshal(e.Message, &message)
 			if e.Type == "extension_ui_request" && e.Method == "confirm" {
-				allow := strings.Contains(e.Message, "fixture-docs-only") || strings.Contains(e.Message, "go test") || strings.Contains(e.Message, "恢复") || strings.Contains(e.Message, "载入")
+				allow := strings.Contains(message, "fixture-approved") || strings.Contains(message, "fixture-docs-only") || strings.Contains(message, "go test") || strings.Contains(message, "恢复") || strings.Contains(message, "载入")
 				if err := json.NewEncoder(in).Encode(map[string]any{"type": "extension_ui_response", "id": e.ID, "confirmed": allow}); err != nil {
 					t.Fatal(err)
 				}
 				continue
 			}
-			if e.Type == "extension_ui_request" && e.Method == "notify" {
-				if !strings.Contains(e.Message, expect) {
+			if parent && e.Type == "agent_end" {
+				notified = true
+			}
+			if !parent && e.Type == "extension_ui_request" && e.Method == "notify" {
+				if !strings.Contains(message, expect) {
 					t.Fatalf("%s: %s", id, e.Message)
 				}
 				notified = true
@@ -270,7 +281,7 @@ func host(t *testing.T, dir, url string) (func(string, string, string), func()) 
 			if e.Type == "extension_error" || (e.Type == "response" && !e.Success) {
 				t.Fatalf("%s: %s", id, lines.Text())
 			}
-			if e.Type == "agent_start" {
+			if !parent && e.Type == "agent_start" {
 				t.Fatal("unexpected parent model turn")
 			}
 		}

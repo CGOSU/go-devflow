@@ -26,11 +26,12 @@ type Profile struct {
 }
 
 type Config struct {
-	Sol     *sol.Config            `json:"sol,omitempty"`
-	Version int                    `json:"version"`
-	Model   string                 `json:"model,omitempty"`
-	Persist bool                   `json:"persist"`
-	Roles   map[roles.Role]Profile `json:"roles"`
+	RoutingModel string                 `json:"routingModel,omitempty"`
+	Sol          *sol.Config            `json:"sol,omitempty"`
+	Version      int                    `json:"version"`
+	Model        string                 `json:"model,omitempty"`
+	Persist      bool                   `json:"persist"`
+	Roles        map[roles.Role]Profile `json:"roles"`
 }
 
 func Defaults() Config {
@@ -117,7 +118,11 @@ func decode(b []byte) (Config, error) {
 			}
 		}
 	}
-	for _, model := range []string{c.Model, c.Roles[roles.Developer].Model, c.Roles[roles.Docs].Model, c.Roles[roles.Architect].Model} {
+	models := []string{c.Model, c.Roles[roles.Developer].Model, c.Roles[roles.Docs].Model, c.Roles[roles.Architect].Model}
+	if c.RoutingModel != "off" {
+		models = append(models, c.RoutingModel)
+	}
+	for _, model := range models {
 		if model == "" {
 			continue
 		}

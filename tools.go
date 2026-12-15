@@ -18,7 +18,7 @@ func guardedTool(cwd string, role roles.Role, name string, eff *efficiency) (sdk
 		return sdk.ToolDefinition{}, errors.New("角色不允许该工具")
 	}
 	if role == roles.Docs && name == "bash" {
-		return docsCommit(cwd), nil
+		return docsCommit(cwd, eff), nil
 	}
 	var d sdk.BuiltinToolDefinition
 	var err error
@@ -53,11 +53,18 @@ func guardedTool(cwd string, role roles.Role, name string, eff *efficiency) (sdk
 		}
 		if name == "bash" {
 			command, _ := args["command"].(string)
-			if err := approveShell(ctx, cwd, command); err != nil {
+			if err := eff.approveShell(ctx, cwd, command); err != nil {
 				return nil, err
+			}
+			if eff.files != nil {
+				eff.files.mu.Lock()
+				defer eff.files.mu.Unlock()
 			}
 			result, err := original(ctx, args)
 			if r, ok := result.(sdk.AgentToolResult); ok && err == nil {
+				if code, known := exitCode(r.StructuredContent); known && code == 0 && !r.IsError {
+					eff.files.validate(ctx, command)
+				}
 				return eff.reduce(ctx, command, r), nil
 			}
 			return result, err
@@ -83,7 +90,15 @@ func guardedTool(cwd string, role roles.Role, name string, eff *efficiency) (sdk
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		var finish func(bool)
+		if eff.files != nil && eff.files.developerStep() {
+			finish = eff.files.before(ctx, target)
+		}
 		result, err := original(ctx, args)
+		if finish != nil {
+			r, ok := result.(sdk.AgentToolResult)
+			finish(err == nil && ok && !r.IsError)
+		}
 		if command == "" || err != nil {
 			return result, err
 		}
@@ -127,7 +142,7 @@ func checkActive(ctx sdk.Context, cwd, name string) error {
 
 // The documentation role receives no general shell. Git only sees explicit
 // literal document paths, never the user's unrelated staging area.
-func docsCommit(cwd string) sdk.ToolDefinition {
+func docsCommit(cwd string, eff *efficiency) sdk.ToolDefinition {
 	return sdk.ToolDefinition{Name: "flow_commit_docs", Label: "提交文档", Description: "只提交列出的已跟踪文档，每次需要用户批准。", ExecutionMode: "sequential",
 		Parameters: sdk.Schema{"type": "object", "properties": map[string]any{"message": map[string]any{"type": "string"}, "paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}, "required": []string{"message", "paths"}},
 		Execute: func(ctx sdk.Context, p map[string]any) (any, error) {
@@ -152,7 +167,7 @@ func docsCommit(cwd string) sdk.ToolDefinition {
 				}
 				args = append(args, rel)
 			}
-			if err := confirm(ctx, "确认提交所列文档？", fmt.Sprintf("git %q", args)); err != nil {
+			if err := eff.authorize(ctx, "commit_docs", "确认提交所列文档？", fmt.Sprintf("git %q", args)); err != nil {
 				return nil, err
 			}
 			res, err := ctx.Exec("git", args)

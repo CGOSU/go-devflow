@@ -15,11 +15,14 @@ import (
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
-func approveShell(ctx sdk.Context, cwd, command string) error {
+func (e *efficiency) approveShell(ctx sdk.Context, cwd, command string) error {
 	if strings.TrimSpace(command) == "" {
 		return errors.New("空命令")
 	}
-	if err := confirm(ctx, "允许在项目中执行这条命令？", fmt.Sprintf("%s\n%q", cwd, command)); err != nil {
+	if recursiveCommand.MatchString(command) {
+		return errors.New("禁止另启代理或直接提交，请交回当前工作流")
+	}
+	if err := e.authorize(ctx, "shell", "允许在项目中执行这条命令？", fmt.Sprintf("%s\n%q", cwd, command)); err != nil {
 		return err
 	}
 	return checkActive(ctx, cwd, "bash")
@@ -60,7 +63,7 @@ func (e *efficiency) validateMutation(ctx sdk.Context, cwd, path, command string
 	if err != nil {
 		return fail("无法核对写入内容")
 	}
-	if err := approveShell(ctx, cwd, command); err != nil {
+	if err := e.approveShell(ctx, cwd, command); err != nil {
 		return fail(err.Error())
 	}
 	bash, err := sdk.CreateBashToolDefinition(cwd, nil)
@@ -87,6 +90,11 @@ func (e *efficiency) validateMutation(ctx sdk.Context, cwd, path, command string
 	r.Content = append(r.Content, sdk.ToolResultContent{Type: "text", Text: "[then_run:succeeded]"})
 	r.Content = append(r.Content, result.Content...)
 	r.Details = map[string]any{"devflowValidated": true, "mutation": r.Details, "validation": result.Details}
+	if e.files != nil {
+		e.files.mu.Lock()
+		e.files.validate(ctx, command)
+		e.files.mu.Unlock()
+	}
 	status = "validated"
 	return r
 }

@@ -32,6 +32,10 @@ func (a *activity) change(phase string, now time.Time) {
 
 func (a *activity) observe(kind string, event map[string]any, now time.Time) {
 	switch kind {
+	case "authorization_start":
+		a.change("等待授权", now)
+	case "authorization_end":
+		a.change("处理中", now)
 	case "turn_start":
 		a.request = requestSample{start: now}
 		a.result = nil

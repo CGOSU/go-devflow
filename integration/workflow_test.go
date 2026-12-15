@@ -173,6 +173,7 @@ func TestRestrictedScriptAndUnknownOutcome(t *testing.T) {
 	run("init", "init", "已创建")
 	run("arch", "auto 分析文件", "OK")
 	run("dev", "auto 运行命令", "refused")
+	run("review", "status", "需核对")
 	if _, err := os.Stat(filepath.Join(dir, "denied.txt")); !os.IsNotExist(err) {
 		t.Fatal("command was not refused")
 	}
@@ -184,7 +185,8 @@ func TestRestrictedScriptAndUnknownOutcome(t *testing.T) {
 	run("retry", "retry --confirm-unknown", "EXPLICIT_RETRY")
 }
 
-func TestDocsCommitOnlySelectedFiles(t *testing.T) {
+func gitFixture(t *testing.T) (string, func(...string) string, func(string, string)) {
+	t.Helper()
 	if os.Getenv("PIG_BIN") == "" {
 		t.Skip("set PIG_BIN")
 	}
@@ -208,6 +210,11 @@ func TestDocsCommitOnlySelectedFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return dir, git, put
+}
+
+func TestDocsCommitOnlySelectedFiles(t *testing.T) {
+	dir, git, put := gitFixture(t)
 	put("guide.md", "initial docs")
 	git("add", "guide.md")
 	git("commit", "-qm", "initial")
@@ -296,5 +303,78 @@ func TestAdviceCreatesReviewablePlan(t *testing.T) {
 	run("execute", "run", "REVIEW_OK")
 	if calls.Load() != 7 {
 		t.Fatal(calls.Load())
+	}
+}
+
+func TestVerifiedBatches(t *testing.T) {
+	dir, git, put := gitFixture(t)
+	put("go.mod", "module example\n\ngo 1.26\n")
+	put("verify_test.go", "package example\nimport \"testing\"\nfunc TestExample(t *testing.T){}\n")
+	files := []string{"a.go", "b.go", "dirty.go", "late.go"}
+	for _, name := range files {
+		put(name, "package example\n")
+	}
+	git("add", ".")
+	git("commit", "-qm", "start")
+	put("dirty.go", "package example\n// user\n")
+	put("other.txt", "user")
+	git("add", "other.txt")
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		n := int(calls.Add(1))
+		last := fmt.Sprint(req.Messages[len(req.Messages)-1].Content)
+		t.Logf("step %d %.200s", n, last)
+		commit := func(name, msg string) {
+			invoke(w, "flow_commit_verified", map[string]any{"paths": []string{name}, "message": msg})
+		}
+		switch n {
+		case 1, 2, 3, 4:
+			invoke(w, "flow_edit", map[string]any{"path": files[n-1], "edits": []any{map[string]string{"oldText": "package example", "newText": "package example\n// checked"}}})
+		case 5:
+			invoke(w, "flow_bash", map[string]string{"command": "go test ./..."})
+		case 6:
+			say(w, `{"status":"complete","summary":"tests ok"}`)
+		case 7:
+			invoke(w, "flow_git", map[string]any{"action": "diff", "paths": files})
+		case 8:
+			commit("a.go", "fixture-approved A")
+		case 9:
+			commit("b.go", "fixture-approved B")
+		case 10:
+			say(w, `{"status":"complete","summary":"two batches"}`)
+		case 11:
+			invoke(w, "flow_git", map[string]any{"action": "diff", "paths": files[2:]})
+		case 12:
+			commit("dirty.go", "fixture-approved DENY")
+		case 13, 14:
+			if !strings.Contains(last, "拒绝提交") {
+				t.Error("unverified change accepted")
+			}
+			if n == 13 {
+				commit("late.go", "fixture-approved DENY")
+			} else {
+				say(w, "REFUSED")
+			}
+		default:
+			t.Error("unexpected")
+			say(w, "stop")
+		}
+	}))
+	defer server.Close()
+	run, _ := host(t, dir, server.URL)
+	run("init", "init", "已创建")
+	run("queue", `queue [{"role":"developer-test","task":"edit","check":"tests","require":["change","shell"]},{"role":"docs-commit","task":"review commit","check":"two","require":["read","commit"]}]`, "核对")
+	run("next", "next", "tests ok")
+	put("late.go", "package example\n// new user edit\n")
+	run("docs", "run", "two batches")
+	run("deny", "docs-commit verify remaining", "REFUSED")
+	if git("log", "-2", "--format=%s") != "fixture-approved B\nfixture-approved A" || git("diff", "--cached", "--name-only") != "other.txt" || git("diff", "--name-only") != "dirty.go\nlate.go" {
+		t.Fatal("incorrect batches")
 	}
 }

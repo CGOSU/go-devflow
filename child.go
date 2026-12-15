@@ -46,6 +46,9 @@ func number(v any) *int64 {
 // the provider succeeded: cancellation and provider errors can also settle.
 func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event)) (string, error) {
 	if s.eff != nil {
+		if s.eff.files != nil {
+			s.eff.files.reset()
+		}
 		s.eff.emit = emit
 		defer func() { s.eff.emit = nil }()
 	}

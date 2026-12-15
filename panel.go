@@ -260,6 +260,13 @@ func (p *controlPanel) setRoles(cfg policy.Config, active []string, provider, mo
 		} else if cfg.Roles[r].Model == "" {
 			source = "跟随宿主"
 		}
+		gitEnabled, verify := gitAccess(cfg, active, r, profile)
+		if gitEnabled {
+			profile.Tools = append(profile.Tools, "flow_git")
+		}
+		if verify && r == roles.Docs {
+			profile.Tools = append(profile.Tools, "flow_commit_verified")
+		}
 		tools := strings.Join(profile.Tools, " · ")
 		if tools == "" {
 			tools = "无工具"
@@ -273,7 +280,11 @@ func (p *controlPanel) setRoles(cfg policy.Config, active []string, provider, mo
 			info += "\n保留的角色模型  " + mapped
 		}
 		if r == roles.Docs && strings.Contains(tools, "bash") {
-			info += "\n仅允许确认后提交指定文档，不能运行通用命令。"
+			scope := "指定文档"
+			if verify {
+				scope += "或当前工作流验收并核对的已跟踪文件"
+			}
+			info += "\n逐批确认后可提交" + scope + "。禁用通用命令。"
 		}
 		item := panelItem{role: r, label: roleLabels[r], value: profile.Model, meta: profile.Thinking, detail: info, hint: source}
 		if !p.pending {
@@ -302,6 +313,8 @@ func (p *controlPanel) setPlan(plan queue.Plan) {
 	for i, t := range plan.Tasks {
 		status := "未开始"
 		switch {
+		case plan.Phase == queue.Review:
+			status = p.phase
 		case i < plan.Index:
 			status = queue.Done.Label()
 		case i == plan.Index:

@@ -21,6 +21,7 @@ const (
 	Blocked Phase = "blocked"
 	Unknown Phase = "unknown"
 	Done    Phase = "done"
+	Review  Phase = "review" // A single answer with tool errors or open questions.
 )
 
 func (phase Phase) Label() string {
@@ -35,6 +36,8 @@ func (phase Phase) Label() string {
 		return "受阻"
 	case Unknown:
 		return "结果未知"
+	case Review:
+		return "需核对"
 	case Done:
 		return "已完成"
 	case "":
@@ -170,13 +173,16 @@ func (p *Plan) Finish(answer string, evidence []string) error {
 	task := p.Current()
 	task.Evidence = evidence
 	if task.Check != "" {
-		var response struct{ Status, Summary string }
+		var response struct {
+			Status string
+			Handoff
+		}
 		if json.Unmarshal([]byte(unfence(answer)), &response) != nil || strings.TrimSpace(response.Summary) == "" {
 			p.Phase = Blocked
 			return errors.New("未收到有效交付摘要")
 		}
-		task.Summary = Bound(response.Summary)
-		if response.Status != "complete" || len(evidence) == 0 {
+		task.Summary = response.Text()
+		if len(response.Pending) > 0 || response.Status != "complete" || len(evidence) == 0 {
 			p.Phase = Blocked
 			return errors.New("执行者报告阻塞或缺少成功工具回执")
 		}
@@ -203,7 +209,7 @@ func hasReceipt(kind string, evidence []string) bool {
 		}
 		switch kind {
 		case "read":
-			if name == "read" || name == "grep" || name == "find" || name == "ls" {
+			if name == "read" || name == "grep" || name == "find" || name == "ls" || name == "flow_git" {
 				return true
 			}
 		case "change":
@@ -215,7 +221,7 @@ func hasReceipt(kind string, evidence []string) bool {
 				return true
 			}
 		case "commit":
-			if name == "flow_commit_docs" {
+			if name == "flow_commit_docs" || name == "flow_commit_verified" {
 				return true
 			}
 		}
@@ -241,7 +247,9 @@ func (p *Plan) Display() string {
 	lines := []string{fmt.Sprintf("%s · %d/%d", p.Phase, p.Index, len(p.Tasks))}
 	for i, t := range p.Tasks {
 		mark := "·"
-		if i < p.Index {
+		if p.Phase == Review {
+			mark = "!"
+		} else if i < p.Index {
 			mark = "✓"
 		} else if i == p.Index {
 			mark = "→"

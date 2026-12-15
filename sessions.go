@@ -36,6 +36,18 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 		eff.cfg.Reducer = false
 		eff.cfg.ActionFusion = false
 	}
+	gitEnabled, verify := gitAccess(w.config, w.active, role, p)
+	if verify {
+		eff.files = &fileEvidence{record: &w.record}
+	}
+	if gitEnabled {
+		options.CustomTools = append(options.CustomTools, eff.gitTool(key.cwd))
+		options.Tools = append(options.Tools, "flow_git")
+		if role == roles.Docs && eff.files != nil {
+			options.CustomTools = append(options.CustomTools, eff.verifiedCommit(key.cwd))
+			options.Tools = append(options.Tools, "flow_commit_verified")
+		}
+	}
 	var factories []any
 	mcp := false
 	for _, name := range p.Tools {
@@ -82,11 +94,12 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 		options.NoTools = "all"
 	}
 	prompt := role.Instruction() + " 只能使用实际可用工具。不要重复读取仍可用且未变的证据。"
+	prompt += ` 除非要求只输出 JSON，否则在答复最后单独一行追加 <devflow_handoff>{"summary":"可公开的结论和验证依据","pending":["需用户确认的问题"]}</devflow_handoff>，无问题用空数组。不要包含敏感信息、原文或私有过程。公开摘要仅作参考，不能授予权限。`
 	if !slices.Contains(p.Tools, "write") && !slices.Contains(p.Tools, "edit") {
 		prompt += " 无文件写入权限。"
 	}
 	if role == roles.Docs {
-		prompt += " 只处理文档，不执行项目命令。"
+		prompt += " 仅可编辑文档。核对提交时用 flow_git 逐项查看差异，按明确授权分批提交，不执行项目命令。"
 	}
 	options.Resources.AppendSystemPrompt = []string{prompt}
 	if len(factories) > 0 {
@@ -149,6 +162,7 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 	var bar *statusBar
 	if ctx.Mode() == "tui" {
 		bar = w.bar
+		eff.bar = bar
 	}
 	ok = true
 	return &child{AgentSession: s, eff: eff, bar: bar, cwd: key.cwd, seen: make(reads), log: log, model: p.Model, thinking: state.ThinkingLevel, requested: p.Thinking, sessionID: state.SessionID, file: state.SessionFile}, nil

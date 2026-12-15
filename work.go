@@ -188,6 +188,9 @@ func (w *work) summary() string {
 	if route := w.roleSummary(); route != "" {
 		summary += "\n" + route
 	}
+	if w.record.Brief != "" {
+		summary += "\n交接 · " + w.record.Brief
+	}
 	return summary + "\n" + id + "\n" + w.savings.detail()
 }
 
@@ -301,7 +304,7 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 func (w *work) propose(run context.Context, ctx sdk.Context, goal string) error {
 	old := w.record.Plan
 	prompt := `结合你先前的调查细化交接方案。执行者看不到你的私有历史，任务中写清范围、关键依据、方案和验收条件，不要仅写“按上面建议”。若目标不明或有必须先决定的问题，只返回 {"clarify":"要向用户确认的具体问题"}。非阻塞待确认项标在相应任务中，不猜测缺失证据。
-否则只返回按依赖排序的扁平 JSON 任务数组，每项格式 {"role":"developer-test","task":"方案与范围","check":"可验证的验收条件","require":["change","shell"]}。开发测试负责实现并验证，独立文档和收尾核对交给 docs-commit。每项描述最多 1536 字节。require 按需指定成功工具回执，read 为查询，change 为写或改文件，shell 为开发命令，commit 仅限经用户授权的指定文档提交，不能提交源码。不要擅自安排提交。目标：
+否则只返回按依赖排序的扁平 JSON 任务数组，每项格式 {"role":"developer-test","task":"方案与范围","check":"可验证的验收条件","require":["change","shell"]}。开发测试负责实现并验证，独立文档和收尾核对交给 docs-commit。每项描述最多 1536 字节。require 按需指定成功工具回执，read 为查询，change 为写或改文件，shell 为开发命令，commit 仅限经用户授权的指定文档或经开发步骤验收、验证并核对过的已跟踪文件提交。源码需先用 flow_edit 或 flow_write 修改，再单独运行测试或构建。不要擅自安排提交。目标：
 ` + goal
 	if old.Current() != nil {
 		prompt += "\n根据已有进度只重排未完成部分：\n" + old.Display()
@@ -312,6 +315,7 @@ func (w *work) propose(run context.Context, ctx sdk.Context, goal string) error 
 		return err
 	}
 	if question := queue.Clarification(answer); question != "" {
+		w.record.Brief = "待确认 · " + cleanLine(question)
 		command := "plan"
 		if old.Current() != nil {
 			command = "replan"
@@ -332,6 +336,7 @@ func (w *work) propose(run context.Context, ctx sdk.Context, goal string) error 
 	if err := w.flow.CheckSpace(handoffBudget * (len(plan.Tasks) - plan.Index)); err != nil {
 		return err
 	}
+	w.record.Brief = ""
 	w.record.Plan = plan
 	return nil
 }
@@ -364,7 +369,7 @@ func (w *work) execute(run context.Context, ctx sdk.Context, single bool) (strin
 		w.log.Write(trace.Event{Event: "step.start", Role: string(task.Role), Step: step, Attempt: task.Attempt})
 		prompt := task.Task
 		if task.Check != "" {
-			prompt += "\n验收条件：" + task.Check + "；本步要求的工具回执：" + strings.Join(task.Require, ",") + `。先使用工具执行和核实。最后只输出 JSON {"status":"complete","summary":"可跨角色共享的结果、变更及验证摘要"}。验收未通过或缺少授权时 status 用 blocked。禁止输出敏感信息。`
+			prompt += "\n验收条件：" + task.Check + "；本步要求的工具回执：" + strings.Join(task.Require, ",") + `。先使用工具执行和核实。最后只输出 JSON {"status":"complete","summary":"可跨角色共享的结果、变更及验证摘要","pending":[]}。有待确认事项放入 pending 字符串数组并标为 blocked。验收未通过或缺少授权时 status 用 blocked。禁止输出敏感信息。`
 		}
 		previous := w.lastHandoff().To
 		answer, err := w.dispatch(run, ctx, task.Role, prompt)
@@ -384,8 +389,29 @@ func (w *work) execute(run context.Context, ctx sdk.Context, single bool) (strin
 				evidence = nil
 			}
 			err = p.Finish(answer, evidence)
-			if err == nil && task.Check != "" && task.Summary != "" {
-				if err = w.flow.ShareFrom(task.Role, fmt.Sprintf("任务 %d (%s) 已完成：%s", step, task.Role, task.Summary)); err != nil {
+			if err == nil && task.Role == roles.Developer && task.Check != "" && session.eff.files != nil {
+				session.eff.files.accept(ctx)
+			}
+			w.record.Brief = task.Summary
+			if task.Check == "" {
+				var handoff queue.Handoff
+				answer, handoff = queue.SplitHandoff(answer)
+				w.record.Brief = handoff.Text()
+				if session.failedTool {
+					p.Phase = queue.Review
+					w.record.Brief = "有工具调用未成功，请核对结果。"
+					answer += "\n" + w.record.Brief
+				} else if len(handoff.Pending) > 0 {
+					p.Phase = queue.Review
+				}
+				task.Summary = w.record.Brief
+			}
+			if err == nil && w.record.Brief != "" && !session.failedTool {
+				label := "已完成"
+				if task.Check == "" {
+					label = "单项答复"
+				}
+				if err = w.flow.ShareFrom(task.Role, fmt.Sprintf("任务 %d (%s) %s：%s", step, task.Role, label, w.record.Brief)); err != nil {
 					w.broken = true
 					return "", err
 				}
@@ -399,6 +425,9 @@ func (w *work) execute(run context.Context, ctx sdk.Context, single bool) (strin
 			return "", saveErr
 		}
 		if err != nil {
+			if task.Summary != "" {
+				err = fmt.Errorf("%w · %s", err, task.Summary)
+			}
 			return "", fmt.Errorf("步骤 %d 状态 %s: %w", step, p.Phase, err)
 		}
 		if task.Check == "" {

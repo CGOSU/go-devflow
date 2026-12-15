@@ -5,6 +5,7 @@ import (
 
 	"devflow/internal/queue"
 	"devflow/internal/roles"
+	"devflow/internal/trace"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 	"github.com/MichaelKinsy/PiG/extensions/sdk/tui"
 )
@@ -53,7 +54,8 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 	intent := queue.Detect(text, c.follow)
 	c.follow = ""
 	pending := c.work != nil && c.work.record.Plan.Current() != nil
-	if intent.Role == "" && !(intent.Continue && pending) {
+	headingForModel := routingHeading(text)
+	if intent.Role == "" && !(intent.Continue && pending) && headingForModel == "" {
 		return nil, nil
 	}
 	// After accepting the task, even a failure must not replay it in the
@@ -62,7 +64,19 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 	if err != nil || !trusted {
 		return nil, nil
 	}
+	ev := trace.Event{Event: "route.decision", Status: "rules"}
+
+	if intent.Role == "" && !pending {
+		intent = c.classify(ctx, headingForModel, &ev)
+		if intent.Role == "" {
+			c.recordRoute(ev)
+			return nil, nil
+		}
+	}
+	ev.Role = string(intent.Role)
 	if pending {
+		ev.Status = "pending"
+		c.recordRoute(ev)
 		if (intent.Continue || intent.Plan) && (c.work.record.Plan.Phase == queue.Ready || c.work.record.Plan.Phase == queue.Paused) {
 			ctx.Notify("已有交接计划。核对后用 /devflow next 执行一步，或用 /devflow run 执行剩余步骤。", "info")
 			return handled, nil
@@ -79,7 +93,7 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 		heading, action = "› 交接规划  "+handoffLabel(handoff), "plan"
 	}
 	showRouteEntry(ctx, heading+"  "+text)
-	if err := c.dispatch(ctx, action, text, func(answer string) { showRouteEntry(ctx, answer) }); err != nil {
+	if err := c.dispatch(ctx, action, text, ev, func(answer string) { showRouteEntry(ctx, answer) }); err != nil {
 		ctx.Notify("DevFlow · "+err.Error(), "error")
 	}
 	return handled, nil
