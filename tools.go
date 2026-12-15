@@ -13,7 +13,7 @@ import (
 )
 
 // Wrap PiG's own tools rather than implementing file replacement or shell execution.
-func guardedTool(cwd string, role roles.Role, name string) (sdk.ToolDefinition, error) {
+func guardedTool(cwd string, role roles.Role, name string, eff *efficiency) (sdk.ToolDefinition, error) {
 	if !policy.Allowed(role, name) {
 		return sdk.ToolDefinition{}, errors.New("角色不允许该工具")
 	}
@@ -35,6 +35,14 @@ func guardedTool(cwd string, role roles.Role, name string) (sdk.ToolDefinition, 
 	if err != nil {
 		return sdk.ToolDefinition{}, err
 	}
+	fuse := eff.cfg.ActionFusion && role == roles.Developer && name != "bash"
+	if fuse {
+		props, ok := d.Parameters["properties"].(map[string]any)
+		if !ok {
+			return sdk.ToolDefinition{}, errors.New("无法读取 PiG 工具参数")
+		}
+		props["then_run"] = sdk.Schema{"type": "object", "description": "可选，写入后确认并验证。失败保留改动。脚本内请分开调用。", "properties": sdk.Schema{"command": sdk.Schema{"type": "string", "minLength": 1}}, "required": []string{"command"}, "additionalProperties": false}
+	}
 	original := d.Execute
 	d.Name = "flow_" + name
 	d.ExecutionMode = "sequential"
@@ -45,24 +53,45 @@ func guardedTool(cwd string, role roles.Role, name string) (sdk.ToolDefinition, 
 		}
 		if name == "bash" {
 			command, _ := args["command"].(string)
-			if strings.TrimSpace(command) == "" {
-				return nil, errors.New("空命令")
-			}
-			if err := confirm(ctx, "允许在项目中执行这条命令？", fmt.Sprintf("%s\n%q", cwd, command)); err != nil {
+			if err := approveShell(ctx, cwd, command); err != nil {
 				return nil, err
 			}
-		} else {
-			path, _ := args["path"].(string)
-			target, err := policy.Target(cwd, role, path)
-			if err != nil {
+			result, err := original(ctx, args)
+			if r, ok := result.(sdk.AgentToolResult); ok && err == nil {
+				return eff.reduce(ctx, command, r), nil
+			}
+			return result, err
+		}
+		path, _ := args["path"].(string)
+		target, err := policy.Target(cwd, role, path)
+		if err != nil {
+			return nil, err
+		}
+		args["path"] = target
+		command := ""
+		if spec, present := args["then_run"]; present {
+			argsRun, _ := spec.(map[string]any)
+			command, _ = argsRun["command"].(string)
+			if !fuse || strings.TrimSpace(command) == "" || strings.Contains(ctx.ToolCallID(), "/") {
+				return nil, errors.New("当前调用不允许 then_run，请分开执行")
+			}
+			if err := checkActive(ctx, cwd, "bash"); err != nil {
 				return nil, err
 			}
-			args["path"] = target
+			delete(args, "then_run")
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return original(ctx, args)
+		result, err := original(ctx, args)
+		if command == "" || err != nil {
+			return result, err
+		}
+		mutation, ok := result.(sdk.AgentToolResult)
+		if !ok || mutation.IsError {
+			return result, nil
+		}
+		return eff.validateMutation(ctx, cwd, target, command, mutation), nil
 	}
 	return d.ToolDefinition, nil
 }

@@ -98,6 +98,36 @@ PiG 0.9.0 原生栏显示 token 用量和缓存命中率。DevFlow 通过事件�
 - 顶层 `model` 可统一指定 `provider/model`，优先于角色的 `model`，都省略时沿用宿主模型。角色的 `thinking` 可选 off、minimal、low、medium、high、xhigh、max、auto，省略时继承宿主。auto 按角色和任务特征选择，实际等级以 PiG 支持为准。
 - 配置、父会话、模型、推理等级或启用的工具变更后，旧权限范围内的工作流不能直接继续。请勿在多个客户端之间共享同一个扩展实例。
 
+## 角色会话的 SoL 优化
+
+`/devflow init` 默认开启以下四项。已有项目设置了 `persist: true` 且未写 `sol` 时也会启用，无需重建项目。内存模式默认关闭。配置放在 `.devflow.json` 顶层，下面仅展示这一项。显式写出 `sol` 后，未列出的功能开关视为关闭，`"sol": {}` 关闭全部四项。
+
+```json
+{
+  "sol": {
+    "observationPack": true,
+    "observationPackExcludedTools": [],
+    "evidencePreservingReducer": true,
+    "onlineContextCompact": true,
+    "actionFusion": true,
+    "cacheWriteReadRatio": 12.5
+  }
+}
+```
+
+| 功能 | 生效范围和边界 |
+| --- | --- |
+| ObservationPack | 角色下次接任务时，检查超过 10 KiB、成功且只有文本的工具结果。至少保留两次后续助手响应。预期节省超过重建缓存后缀的成本时，才用 PiG 的上下文编辑把历史输出换成预览和编号。固定排除 `codemode`、`architect_codemode`、`docs_codemode`、`obs_recall`，可按实际工具名追加排除项。 |
+| Evidence Preserving Reducer | 开发角色直接调用 `flow_bash` 或写后验证时，对已识别的构建和测试日志在本地提取行号、原句和退出码。要求输出至少 4 KiB、原文完整且不超过 600,000 字节。发现疑似凭据、失败没有诊断依据、归档失败或收益不足时沿用 PiG 返回内容。 |
+| Online Context Compact | 同角色下一次派发前，结合窗口压力、近期增长、队列剩余同角色步骤和上次压缩成本做估算。仅当 PiG 允许自动压缩且会话空闲时调用原生压缩，可能产生一次摘要费用。不会中断任务或另发继续消息。该轮尝试压缩后跳过 ObservationPack。 |
+| Action Fusion | 有 Shell 权限的开发角色直接调用 `flow_write` 或 `flow_edit` 时，可附带 `"then_run": {"command": "go test ./..."}`。命令单独确认，成功后分别提供 change 和 shell 回执。若拒绝、文件在确认期间发生变化或验证失败，保留修改并报告失败。CodeMode 中请分开调用。 |
+
+历史原文保存在当前角色的 PiG 会话中。工具 `obs_recall` 接受 `id` 和可选的 UTF-8 字节偏移 `offset`，每次最多返回 16 KiB，下一页从返回范围的结束位置开始。持久化恢复后原角色可继续取回，文件已变化时应重读最新版本。请按敏感数据保护角色会话。
+
+`cacheWriteReadRatio` 是缓存写入相对读取的估算单价倍数，默认 12.5，可设为 0。调整历史可能导致后续前缀失效，实际成本以提供方统计为准。重启后会重新积累请求次数和窗口增长数据。
+
+默认不调用额外的日志筛选模型。如需启用，在 `sol` 内指定 `"reducerModel": "provider/model"`，使用 PiG 已注册的模型。日志预览和原文均至少 16 KiB 且匹配超过 10 行诊断时，最多发送 4 KiB 的候选行，可能包含项目数据。敏感词过滤无法保证脱敏。只接受候选行号，原句由本地提取，模型失败或返回无效行号时保留 PiG 输出。
+
 ## 任务和交接
 
 | 命令 | 行为 |
@@ -142,6 +172,8 @@ export DEVFLOW_TRACE_DIR="$HOME/.local/state/devflow/traces"
 - 用 workflowId 跨恢复关联工作流，用 runtimeId 和 seq 确定一次运行内的顺序。step、attempt、taskId、handoffId 将队列和角色交接关联起来。
 - sessionKey、sessionReused、fromCursor、toCursor 表示会话和增量范围。context.stale_read 标记文件过期提示。原生 read 的 fileKey、textKey 是单份运行日志内的带密钥指纹。不会为计算指纹重新读文件。
 - turn.start 和 assistant.end 通过任务内 requestId 关联。首段文字延迟、工具耗时、上下文用量、重试与压缩事件用于定位开销。usage 按 PiG 报告记录 input、output、cacheRead、cacheWrite，不能据此直接判定缓存未命中的原因。
+- `assistant.end` 记录首段有效内容和首段文字的延迟。`task.metrics` 记录角色任务的模型轮次、工具调用数、耗时和采样时整个 Go 进程的堆分配量。堆分配量不等于进程常驻内存。额外的日志筛选和压缩调用分别看 `sol.reducer_request` 和 `sol.compact`。
+- `sol.pack`、`sol.recall`、`sol.reduce` 和 `sol.fusion` 通过 taskId 和 sessionKey 关联角色任务。用 beforeBytes、afterBytes 核对内容长度，estimatedSavedTokens 是上下文估计减量，实际计费用量请看 usage。
 - 不记录消息、路径、命令、工具参数或结果正文。模型名、工具名和运行元数据仍可能敏感。事件文件和检查点分开管理，旧文件需自行清理。
 
 ## 构建与验证

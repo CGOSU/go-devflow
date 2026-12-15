@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"devflow/internal/roles"
+	"devflow/internal/sol"
 )
 
 const Filename = ".devflow.json"
@@ -25,6 +26,7 @@ type Profile struct {
 }
 
 type Config struct {
+	Sol     *sol.Config            `json:"sol,omitempty"`
 	Version int                    `json:"version"`
 	Model   string                 `json:"model,omitempty"`
 	Persist bool                   `json:"persist"`
@@ -44,6 +46,7 @@ func Defaults() Config {
 func Init(dir string) error {
 	c := Defaults()
 	c.Persist = true
+	c.Sol = sol.Defaults()
 	for key, p := range c.Roles {
 		p.Thinking = "auto"
 		p.Tools = append(p.Tools, "codemode")
@@ -96,6 +99,11 @@ func decode(b []byte) (Config, error) {
 	if dec.Decode(&struct{}{}) != io.EOF || c.Version != 1 || len(c.Roles) != 3 {
 		return c, errors.New("需要版本 1 的配置和三个角色")
 	}
+	if c.Sol != nil {
+		if err := c.Sol.Validate(); err != nil {
+			return c, err
+		}
+	}
 	for r, p := range c.Roles {
 		if r.Instruction() == "" {
 			return c, fmt.Errorf("未知角色 %q", r)
@@ -119,6 +127,18 @@ func decode(b []byte) (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// Keep the version-1 fingerprint of existing projects. Non-persistent
+// sessions without explicit settings retain the original read-only surface.
+func (c Config) Efficiency() sol.Config {
+	if c.Sol != nil {
+		return *c.Sol
+	}
+	if c.Persist {
+		return *sol.Defaults()
+	}
+	return sol.Config{}
 }
 
 func (c Config) Fingerprint() string {

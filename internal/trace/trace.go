@@ -17,13 +17,21 @@ import (
 const maxSize = 2 << 20
 
 type Event struct {
-	Tokens      *int   `json:"contextTokens,omitempty"`
-	Window      int    `json:"contextWindow,omitempty"`
-	Profile     string `json:"profile,omitempty"`
-	Step        int    `json:"step,omitempty"`
-	Attempt     int    `json:"attempt,omitempty"`
-	SharedBytes int    `json:"sharedBytes,omitempty"`
-	FirstTextMS *int64 `json:"firstTextMs,omitempty"`
+	Requests     int    `json:"requests,omitempty"`
+	ToolCalls    int    `json:"toolCalls,omitempty"`
+	HeapBytes    uint64 `json:"heapBytes,omitempty"`
+	BeforeBytes  int    `json:"beforeBytes,omitempty"`
+	AfterBytes   int    `json:"afterBytes,omitempty"`
+	Forecast     int    `json:"forecastRequests,omitempty"`
+	SavedTokens  int    `json:"estimatedSavedTokens,omitempty"`
+	FirstDeltaMS *int64 `json:"firstDeltaMs,omitempty"`
+	Tokens       *int   `json:"contextTokens,omitempty"`
+	Window       int    `json:"contextWindow,omitempty"`
+	Profile      string `json:"profile,omitempty"`
+	Step         int    `json:"step,omitempty"`
+	Attempt      int    `json:"attempt,omitempty"`
+	SharedBytes  int    `json:"sharedBytes,omitempty"`
+	FirstTextMS  *int64 `json:"firstTextMs,omitempty"`
 
 	Model     string `json:"model,omitempty"`
 	Thinking  string `json:"thinking,omitempty"`

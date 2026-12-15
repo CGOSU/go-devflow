@@ -211,6 +211,15 @@ func (w *work) forget(r roles.Role) {
 func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text string) (string, error) {
 	p := w.config.Resolve(r, w.active, w.key.provider, w.key.model, w.key.thinking)
 	p.Thinking = policy.Effort(r, p.Thinking, text)
+	if s := w.children[r]; s != nil && s.eff != nil {
+		s.eff.future = 0
+		plan := w.record.Plan
+		for _, t := range plan.Tasks[plan.Index:] {
+			if t.Role == r {
+				s.eff.future++
+			}
+		}
+	}
 	if s := w.children[r]; s != nil && s.requested != p.Thinking {
 		if err := s.SetThinkingLevel(p.Thinking); err != nil {
 			return "", err

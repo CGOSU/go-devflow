@@ -31,12 +31,17 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 		}
 		options.SessionManager = &mgr
 	}
+	eff := &efficiency{cfg: w.config.Efficiency()}
+	if role != roles.Developer || !slices.Contains(p.Tools, "bash") {
+		eff.cfg.Reducer = false
+		eff.cfg.ActionFusion = false
+	}
 	var factories []any
 	mcp := false
 	for _, name := range p.Tools {
 		switch name {
 		case "edit", "write", "bash":
-			definition, err := guardedTool(key.cwd, role, name)
+			definition, err := guardedTool(key.cwd, role, name, eff)
 			if err != nil {
 				return nil, err
 			}
@@ -66,6 +71,12 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 		factories = append(factories, sdk.CreateMcpExtension())
 	} else {
 		options.ExcludeTools = []string{"mcp__*", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"}
+	}
+	recall := len(options.Tools) > 0 && (eff.cfg.ObservationPack || eff.cfg.Reducer)
+	if recall {
+		eff.pending = ref.ID != ""
+		options.Tools = append(options.Tools, "obs_recall")
+		options.CustomTools = append(options.CustomTools, eff.recallTool())
 	}
 	if len(options.Tools) == 0 {
 		options.NoTools = "all"
@@ -125,12 +136,22 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 			return nil, fmt.Errorf("PiG 未激活指定工具 %s", name)
 		}
 	}
+	eff.id = state.SessionID
+	if eff.cfg.Compact {
+		eff.settings = compactSettings(ctx, p.Model)
+	}
+	if recall || eff.cfg.Compact {
+		eff.manager, err = s.SessionManager()
+		if err != nil {
+			return nil, err
+		}
+	}
 	var bar *statusBar
 	if ctx.Mode() == "tui" {
 		bar = w.bar
 	}
 	ok = true
-	return &child{AgentSession: s, bar: bar, cwd: key.cwd, seen: make(reads), log: log, model: p.Model, thinking: state.ThinkingLevel, requested: p.Thinking, sessionID: state.SessionID, file: state.SessionFile}, nil
+	return &child{AgentSession: s, eff: eff, bar: bar, cwd: key.cwd, seen: make(reads), log: log, model: p.Model, thinking: state.ThinkingLevel, requested: p.Thinking, sessionID: state.SessionID, file: state.SessionFile}, nil
 }
 
 // Keep child transcripts out of the user's normal conversation list. Opening a

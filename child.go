@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"time"
 
 	"devflow/internal/trace"
@@ -13,6 +14,7 @@ import (
 type child struct {
 	*sdk.AgentSession
 	bar                        *statusBar
+	eff                        *efficiency
 	log                        *trace.Log
 	cwd                        string
 	seen                       reads
@@ -27,6 +29,10 @@ func number(v any) *int64 {
 	case float64:
 		i := int64(n)
 		return &i
+	case interface{ Int64() (int64, error) }:
+		if i, err := n.Int64(); err == nil {
+			return &i
+		}
 	case int64:
 		return &n
 	case int:
@@ -39,14 +45,31 @@ func number(v any) *int64 {
 // PiG's Prompt waits for subscribed events. A nil return alone doesn't mean
 // the provider succeeded: cancellation and provider errors can also settle.
 func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event)) (string, error) {
+	if s.eff != nil {
+		s.eff.emit = emit
+		defer func() { s.eff.emit = nil }()
+	}
+	s.boundary(ctx)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if delta := s.seen.changes(s.cwd); delta != "" {
 		text = delta + "\n" + text
 		emit(trace.Event{Event: "context.stale_read", SharedBytes: len(delta)})
 	}
 	s.evidence = nil
 	s.failedTool = false
-	var first *int64
-	var turn int
+	var first, firstDelta *int64
+	var turn, toolCalls int
+	if s.log.Enabled() {
+		since := time.Now()
+		defer func() {
+			var stats runtime.MemStats
+			runtime.ReadMemStats(&stats)
+			ms := time.Since(since).Milliseconds()
+			emit(trace.Event{Event: "task.metrics", Requests: turn, ToolCalls: toolCalls, ElapsedMS: &ms, HeapBytes: stats.HeapAlloc})
+		}()
+	}
 	var stop string
 	var started time.Time
 	starts := map[string]time.Time{}
@@ -70,16 +93,26 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 		switch e["type"] {
 		case "turn_start":
 			turn++
-			first = nil
+			first, firstDelta = nil, nil
 			stop = ""
 			started = time.Now()
 			emit(trace.Event{Event: "turn.start", Model: s.model, Thinking: s.thinking, RequestID: fmt.Sprintf("r%d", turn)})
 		case "auto_compaction_start", "auto_compaction_end", "auto_retry_start", "auto_retry_end":
+			if e["type"] == "auto_compaction_end" && s.eff != nil {
+				s.eff.budget.Previous = 0
+				s.eff.budget.Since = 0
+				s.eff.budget.Growth = 0
+			}
 			emit(trace.Event{Event: e["type"].(string)})
 		case "message_update":
 			if first == nil && !started.IsZero() {
 				delta, _ := e["assistantMessageEvent"].(map[string]any)
-				if delta["type"] == "text_delta" {
+				text, _ := delta["delta"].(string)
+				if text != "" && firstDelta == nil && (delta["type"] == "thinking_delta" || delta["type"] == "toolcall_delta" || delta["type"] == "text_delta") {
+					ms := time.Since(started).Milliseconds()
+					firstDelta = &ms
+				}
+				if delta["type"] == "text_delta" && text != "" {
 					ms := time.Since(started).Milliseconds()
 					first = &ms
 				}
@@ -90,19 +123,20 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 				return
 			}
 			stop, _ = m["stopReason"].(string)
-			event := trace.Event{Event: "assistant.end", FirstTextMS: first, Status: stop, RequestID: fmt.Sprintf("r%d", turn)}
+			event := trace.Event{Event: "assistant.end", FirstTextMS: first, FirstDeltaMS: firstDelta, Status: stop, RequestID: fmt.Sprintf("r%d", turn)}
 			if !started.IsZero() {
 				ms := time.Since(started).Milliseconds()
 				event.ElapsedMS = &ms
 			}
 			if u, ok := m["usage"].(map[string]any); ok && stop != "error" && stop != "aborted" {
-				event.Usage = &trace.Usage{Input: number(u["input"]), Output: number(u["output"]), CacheRead: number(u["cacheRead"]), CacheWrite: number(u["cacheWrite"])}
+				event.Usage = usageFields(u)
 			}
 			emit(event)
 		case "tool_execution_start", "tool_execution_end":
 			event := trace.Event{Event: "tool.start", RequestID: fmt.Sprintf("r%d", turn), ToolCallID: idFor(e["toolCallId"]), ParentToolCallID: idFor(e["parentToolCallId"])}
 			event.ToolName, _ = e["toolName"].(string)
 			if event.Event == "tool.start" && e["type"] == "tool_execution_start" {
+				toolCalls++
 				starts[event.ToolCallID] = time.Now()
 			}
 			if event.ToolName == "read" {
@@ -121,6 +155,7 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 				}
 			}
 			if e["type"] == "tool_execution_end" {
+				s.observeTool(e, event.ToolName)
 				event.Event = "tool.end"
 				if at, ok := starts[event.ToolCallID]; ok {
 					ms := time.Since(at).Milliseconds()
@@ -132,6 +167,13 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 					s.failedTool = true
 				} else if event.ToolCallID != "" && len(s.evidence) < 64 {
 					s.evidence = append(s.evidence, event.ToolCallID+":"+event.ToolName)
+					if (event.ToolName == "flow_edit" || event.ToolName == "flow_write") && len(s.evidence) < 64 {
+						result, _ := e["result"].(map[string]any)
+						details, _ := result["details"].(map[string]any)
+						if details["devflowValidated"] == true {
+							s.evidence = append(s.evidence, event.ToolCallID+"v:flow_bash")
+						}
+					}
 				}
 			}
 			emit(event)
@@ -145,10 +187,18 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if s.log.Enabled() {
+	if s.log.Enabled() || s.eff != nil && s.eff.cfg.Compact {
 		if usage, err := s.GetContextUsage(); err == nil && usage != nil {
+			if s.eff != nil && usage.Tokens != nil {
+				s.eff.budget.Observe(*usage.Tokens, turn)
+				s.eff.window = usage.ContextWindow
+			}
 			emit(trace.Event{Event: "context.usage", Tokens: usage.Tokens, Window: usage.ContextWindow})
 		}
+	}
+	if s.eff != nil {
+		s.eff.turns += turn
+		s.eff.tasks++
 	}
 	if stop != "stop" {
 		return "", fmt.Errorf("角色回复未正常结束 (%s)，请核对后检查 /devflow status", stop)
@@ -161,4 +211,8 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 		return "", errors.New("没有收到本次回复")
 	}
 	return *answer, nil
+}
+
+func usageFields(u map[string]any) *trace.Usage {
+	return &trace.Usage{Input: number(u["input"]), Output: number(u["output"]), CacheRead: number(u["cacheRead"]), CacheWrite: number(u["cacheWrite"])}
 }

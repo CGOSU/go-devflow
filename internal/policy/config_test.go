@@ -7,7 +7,26 @@ import (
 	"testing"
 
 	"devflow/internal/roles"
+	"devflow/internal/sol"
 )
+
+func TestEfficiencyDefaults(t *testing.T) {
+	c := Defaults()
+	if c.Efficiency().ObservationPack {
+		t.Fatal("implicit memory mode changed")
+	}
+	c.Persist = true
+	fp := c.Fingerprint()
+	eff := c.Efficiency()
+	if !eff.ObservationPack || !eff.Compact || !eff.Reducer || !eff.ActionFusion || eff.ReducerModel != "" || c.Fingerprint() != fp {
+		t.Fatal("legacy defaults")
+	}
+	c.Sol = &sol.Config{}
+	eff = c.Efficiency()
+	if eff.ObservationPack || eff.Compact || eff.Reducer || eff.ActionFusion || c.Fingerprint() == fp {
+		t.Fatal("opt-out ignored")
+	}
+}
 
 func TestInitAndNarrow(t *testing.T) {
 	dir := t.TempDir()
