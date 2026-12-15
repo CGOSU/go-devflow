@@ -14,17 +14,14 @@ import (
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
-func openChild(ctx sdk.Context, role roles.Role, key scope, p policy.Profile, log *trace.Log, dir string, ref roles.Reference) (*child, error) {
+func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.Profile, log *trace.Log, dir string, ref roles.Reference) (*child, error) {
 	provider, id, _ := strings.Cut(p.Model, "/")
-	model, err := ctx.ModelRegistry().Find(provider, id)
+	model, runtime, err := w.extra.resolve(ctx, provider, id)
 	if err != nil {
 		return nil, err
 	}
-	if model == nil {
-		return nil, fmt.Errorf("PiG 找不到模型 %s", p.Model)
-	}
 	options := sdk.CreateAgentSessionOptions{
-		Cwd: key.cwd, Model: model, ThinkingLevel: p.Thinking, InMemory: dir == "",
+		Cwd: key.cwd, Model: model, ModelRuntime: runtime, ThinkingLevel: p.Thinking, InMemory: dir == "",
 		Resources: sdk.ResourceOptions{NoExtensions: true, NoSkills: true, NoPromptTemplates: true, NoThemes: true},
 	}
 	if dir != "" {

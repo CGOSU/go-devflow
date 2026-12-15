@@ -19,20 +19,9 @@ type modelOption struct {
 }
 
 func availableModels(ctx sdk.Context, fixed string) ([]modelOption, error) {
-	scoped, err := ctx.ScopedModels()
+	models, err := roleModels(ctx, "")
 	if err != nil {
 		return nil, err
-	}
-	var models []map[string]any
-	if len(scoped) > 0 {
-		for _, entry := range scoped {
-			models = append(models, entry.Model)
-		}
-	} else {
-		models, err = ctx.ModelRegistry().GetAvailable()
-		if err != nil {
-			return nil, err
-		}
 	}
 	options := modelOptions(models)
 	if fixed != "" {

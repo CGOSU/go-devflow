@@ -20,6 +20,7 @@ import (
 const handoffBudget = 1600
 
 type work struct {
+	extra    supplementalRuntime
 	key      scope
 	config   policy.Config
 	active   []string
@@ -195,7 +196,7 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 	}
 	ctx.SetStatus("devflow", w.badge()+" · "+string(r)+" · "+p.Model)
 	answer, err := w.flow.Run(run, r, text, func(role roles.Role, log *trace.Log) (roles.Session, error) {
-		session, err := openChild(ctx, role, w.key, p, log, w.dir, w.record.Snapshot.Slots[role])
+		session, err := w.openChild(ctx, role, w.key, p, log, w.dir, w.record.Snapshot.Slots[role])
 		if err != nil {
 			return nil, err
 		}
