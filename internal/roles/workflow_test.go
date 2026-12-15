@@ -51,7 +51,13 @@ func TestRoleHistoryAndDelta(t *testing.T) {
 		t.Fatal(err)
 	}
 	run(Developer, "A")
+	if got := w.LastHandoff(); got != (Handoff{To: Developer}) {
+		t.Fatal(got)
+	}
 	run(Docs, "B")
+	if got := w.LastHandoff(); got != (Handoff{From: Developer, To: Docs}) {
+		t.Fatal(got)
+	}
 	if err := w.Share("two"); err != nil {
 		t.Fatal(err)
 	}
@@ -103,6 +109,9 @@ func TestOpenFailurePreservesUnsentDeltas(t *testing.T) {
 	}
 	if _, err := w.Run(t.Context(), Architect, "A", func(Role, *trace.Log) (Session, error) { return nil, errors.New("open") }); err == nil {
 		t.Fatal("missing failure")
+	}
+	if got := w.LastHandoff(); got != (Handoff{}) {
+		t.Fatal("failed open changed route", got)
 	}
 	s := &fakeSession{}
 	if _, err := w.Run(t.Context(), Architect, "B", func(Role, *trace.Log) (Session, error) { return s, nil }); err != nil {

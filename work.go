@@ -140,8 +140,35 @@ func (w *work) shortID() string {
 	return w.record.ID[:min(8, len(w.record.ID))]
 }
 
+func (w *work) lastHandoff() roles.Handoff {
+	if w.flow == nil {
+		return roles.Handoff{}
+	}
+	return w.flow.LastHandoff()
+}
+
+func handoffLabel(h roles.Handoff) string {
+	from, to := roleLabels[h.From], roleLabels[h.To]
+	if from != "" && to != "" && from != to {
+		return from + " → " + to
+	}
+	return to
+}
+
+func (w *work) roleSummary() string {
+	var parts []string
+	if label := handoffLabel(w.lastHandoff()); label != "" {
+		parts = append(parts, "最近派发  "+label)
+	}
+	p := &w.record.Plan
+	if t := p.Current(); t != nil && (p.Phase == queue.Ready || p.Phase == queue.Paused) {
+		parts = append(parts, "下一步  "+roleLabels[t.Role])
+	}
+	return strings.Join(parts, " · ")
+}
+
 func (w *work) badge() string {
-	return statusLine(0, w.progressBadge(w.phaseLabel()), w.savings.label(), w.shortID())
+	return statusLine(0, w.progressBadge(w.phaseLabel()), w.roleSummary(), w.savings.label(), w.shortID())
 }
 
 func (w *work) progressBadge(label string) string {
@@ -157,7 +184,11 @@ func (w *work) summary() string {
 	if w.config.Persist {
 		id = "恢复编号 " + w.record.ID
 	}
-	return w.flow.Status(w.phaseLabel()) + "\n" + id + "\n" + w.savings.detail()
+	summary := w.flow.Status(w.phaseLabel())
+	if route := w.roleSummary(); route != "" {
+		summary += "\n" + route
+	}
+	return summary + "\n" + id + "\n" + w.savings.detail()
 }
 
 func (w *work) status() string {
@@ -234,10 +265,12 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 		s.thinking, s.requested = st.ThinkingLevel, p.Thinking
 	}
 	// Planning can run while the previous queue is still paused or empty.
+	handoff := roles.Handoff{From: w.lastHandoff().To, To: r}
+	label := handoffLabel(handoff)
 	if ctx.Mode() == "tui" {
-		w.bar.begin(ctx, roleLabels[r], p.Model, w.progressBadge(queue.Running.Label()))
+		w.bar.begin(ctx, label, p.Model, w.progressBadge(queue.Running.Label()))
 	} else {
-		ctx.SetStatus("devflow", w.progressBadge(queue.Running.Label())+" · "+roleLabels[r]+" · "+p.Model)
+		ctx.SetStatus("devflow", label+" · "+w.progressBadge(queue.Running.Label())+" · "+p.Model)
 	}
 	answer, err := w.flow.Run(run, r, text, func(role roles.Role, log *trace.Log) (roles.Session, error) {
 		session, err := w.openChild(ctx, role, w.key, p, log, w.dir, w.record.Snapshot.Slots[role])
@@ -325,7 +358,15 @@ func (w *work) execute(run context.Context, ctx sdk.Context, single bool) (strin
 		if task.Check != "" {
 			prompt += "\n验收条件：" + task.Check + "；本步要求的工具回执：" + strings.Join(task.Require, ",") + `。先使用工具执行和核实。最后只输出 JSON {"status":"complete","summary":"可跨角色共享的结果、变更及验证摘要"}。验收未通过或缺少授权时 status 用 blocked。禁止输出敏感信息。`
 		}
+		previous := w.lastHandoff().To
 		answer, err := w.dispatch(run, ctx, task.Role, prompt)
+		// Preserve fast queue transitions even when the footer has already
+		// advanced to another step by the time the user looks at it.
+		if ctx.Mode() == "tui" && task.Check != "" && previous != "" && previous != task.Role {
+			if accepted := w.lastHandoff(); accepted.To == task.Role {
+				showRouteEntry(ctx, fmt.Sprintf("› 第 %d 步  %s", step, handoffLabel(accepted)))
+			}
+		}
 		if err != nil {
 			p.Phase = queue.Unknown
 		} else {

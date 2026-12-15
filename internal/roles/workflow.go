@@ -53,7 +53,20 @@ var (
 	ErrUnknown = errors.New("上次执行结果未知，请先核对副作用")
 )
 
+// Handoff records consecutive accepted dispatches. Planned roles and
+// failures to open a session must not change the last known handler.
+type Handoff struct {
+	From, To Role
+}
+
+func (w *Workflow) LastHandoff() Handoff {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.handoff
+}
+
 type Workflow struct {
+	handoff            Handoff
 	mu                 sync.Mutex
 	log                *trace.Log
 	sessions           map[Role]*slot
@@ -198,6 +211,9 @@ func (w *Workflow) Run(ctx context.Context, role Role, task string, open Open) (
 		emit(trace.Event{Event: "role.handoff_rejected", Status: "cancelled"})
 		return "", err
 	}
+	w.mu.Lock()
+	w.handoff = Handoff{From: w.handoff.To, To: role}
+	w.mu.Unlock()
 	emit(trace.Event{Event: "role.handoff_accepted"})
 	result, err := current.session.Prompt(ctx, task, emit)
 	w.mu.Lock()

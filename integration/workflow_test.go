@@ -97,6 +97,7 @@ func TestPersistentWorkflow(t *testing.T) {
 	run, stop := host(t, dir, server.URL)
 	run("init", "init", "已创建")
 	run("plan", "plan build example", "核对")
+	run("planned-roles", "status", "最近派发  架构师 · 下一步  开发测试")
 	run("step", "next", "paused")
 	data, err := os.ReadFile(filepath.Join(dir, "answer.go"))
 	if err != nil || !strings.Contains(string(data), "Answer = 42") {
@@ -110,10 +111,12 @@ func TestPersistentWorkflow(t *testing.T) {
 	stop()
 	run, _ = host(t, dir, server.URL)
 	run("restore", "resume "+id, "paused")
+	run("restored-roles", "status", "最近派发  架构师 → 开发测试 · 下一步  文档提交")
 	if calls.Load() != 5 {
 		t.Fatal("unexpected replay")
 	}
 	run("rest", "run", "verified final file")
+	run("end-roles", "status", "最近派发  文档提交 → 开发测试")
 	data, err = os.ReadFile(filepath.Join(dir, "README.md"))
 	if err != nil || string(data) != "Answer 42" {
 		t.Fatal("missing docs", err)

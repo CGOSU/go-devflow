@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"devflow/internal/queue"
+	"devflow/internal/roles"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 	"github.com/MichaelKinsy/PiG/extensions/sdk/tui"
 )
@@ -64,11 +65,27 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 		ctx.Notify("有未完成的队列，本次未派发。用 /devflow 查看当前步骤或结束工作流。", "warning")
 		return handled, nil
 	}
-	showRouteEntry(ctx, "› "+roleLabels[role]+"  "+text)
+	handoff := roles.Handoff{To: role}
+	if c.work != nil {
+		handoff.From = c.work.lastHandoff().To
+	}
+	showRouteEntry(ctx, autoHeading(handoff)+"  "+text)
 	if err := c.dispatch(ctx, string(role), text, func(answer string) { showRouteEntry(ctx, answer) }); err != nil {
 		ctx.Notify("DevFlow · "+err.Error(), "error")
 	}
 	return handled, nil
+}
+
+func autoHeading(h roles.Handoff) string {
+	label := "自动选角"
+	if h.From != "" {
+		if h.From == h.To {
+			label = "沿用角色"
+		} else {
+			label = "角色切换"
+		}
+	}
+	return "› " + label + "  " + handoffLabel(h)
 }
 
 // A custom entry is visible in the transcript without becoming an LLM

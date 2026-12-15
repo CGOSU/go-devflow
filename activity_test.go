@@ -5,6 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"devflow/internal/roles"
+	"devflow/internal/sol"
+	"devflow/internal/state"
 	"github.com/MichaelKinsy/PiG/extensions/sdk/tui"
 )
 
@@ -79,6 +82,51 @@ func TestStatusPrioritiesAndSource(t *testing.T) {
 	}
 	b.observe(true, "auto_retry_start", nil)
 	if got := b.line(96, time.Now()); !strings.Contains(got, "等待重试") {
+		t.Fatal(got)
+	}
+}
+
+func TestRoleSwitchDisplay(t *testing.T) {
+	for _, test := range []struct {
+		from, to     roles.Role
+		title, label string
+	}{
+		{"", roles.Architect, "自动选角", "架构师"},
+		{roles.Architect, roles.Developer, "角色切换", "架构师 → 开发测试"},
+		{roles.Docs, roles.Docs, "沿用角色", "文档提交"},
+	} {
+		h := roles.Handoff{From: test.from, To: test.to}
+		if got := autoHeading(h); got != "› "+test.title+"  "+test.label || handoffLabel(h) != test.label {
+			t.Fatal(got)
+		}
+	}
+	now := time.Now()
+	b := statusBar{shortID: "ABCDEFGH", workflow: "DevFlow · 已完成 · 1/1", lastRole: "架构师 → 开发测试", last: []string{"20.0 TPS", "首包 1.0s", "缓存 R200 W30"}, savings: newSavingsMeter(*sol.Defaults(), state.SoLSavings{Packed: 3100})}
+	for _, a := range []*activity{nil,
+		{phase: "↑ 等待模型", role: b.lastRole, changed: now},
+		{phase: streamingLabel, role: b.lastRole, changed: now, request: requestSample{start: now.Add(-time.Second), first: now, output: 20}},
+	} {
+		b.active = a
+		for _, width := range []int{18, 40, 48, 64, 80, 110} {
+			line := b.line(width, now)
+			if tui.VisibleWidth(line) > width || !strings.Contains(line, "开发测试") || width >= 64 && !strings.HasPrefix(line, b.lastRole) {
+				t.Fatal(width, line)
+			}
+			if width >= 40 && (!strings.Contains(line, "SoL") || (a == nil || a.phase == streamingLabel) && !strings.Contains(line, "20.0 TPS")) {
+				t.Fatal(width, line)
+			}
+			if width >= 40 && a != nil && !strings.Contains(line, a.phase) {
+				t.Fatal(width, line)
+			}
+		}
+	}
+	b.active = &activity{phase: "↑ 等待模型", changed: now}
+	if got := b.line(100, now); !strings.HasPrefix(got, "主会话") || strings.Contains(got, "开发测试") {
+		t.Fatal(got)
+	}
+	b.active = nil
+	b.lastRole = parentLabel
+	if got := b.line(100, now); !strings.HasPrefix(got, "主会话") || strings.Contains(got, "开发测试") {
 		t.Fatal(got)
 	}
 }

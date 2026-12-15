@@ -1,15 +1,17 @@
 package roles
 
 import (
-	"devflow/internal/trace"
 	"errors"
+
+	"devflow/internal/trace"
 )
 
 // Snapshot excludes session transcripts. PiG persists those under its own format.
 type Snapshot struct {
-	Shared []string
-	Tasks  int
-	Slots  map[Role]Reference
+	Handoff Handoff `json:",omitzero"`
+	Shared  []string
+	Tasks   int
+	Slots   map[Role]Reference
 }
 
 type Reference struct {
@@ -22,7 +24,7 @@ type Reference struct {
 func (w *Workflow) Snapshot() Snapshot {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	s := Snapshot{Shared: append([]string(nil), w.shared...), Tasks: w.tasks, Slots: map[Role]Reference{}}
+	s := Snapshot{Handoff: w.handoff, Shared: append([]string(nil), w.shared...), Tasks: w.tasks, Slots: map[Role]Reference{}}
 	for r, v := range w.sessions {
 		s.Slots[r] = Reference{Key: v.key, Cursor: v.cursor}
 	}
@@ -32,6 +34,7 @@ func (w *Workflow) Snapshot() Snapshot {
 func Restore(log *trace.Log, s Snapshot) (*Workflow, error) {
 	w := New(log)
 	w.tasks = s.Tasks
+	w.handoff = s.Handoff
 	for _, text := range s.Shared {
 		w.sharedBytes += len(text)
 		w.shared = append(w.shared, text)

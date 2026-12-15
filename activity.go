@@ -150,9 +150,7 @@ func (a *activity) live(now time.Time) []string {
 			}
 			parts = append(parts, fmt.Sprintf("≈%.1f TPS", tokens/d))
 		}
-		parts = append(parts, a.role, r.firstToken())
-	} else {
-		parts = append(parts, a.role)
+		parts = append(parts, r.firstToken())
 	}
 	return append(parts, a.progress, a.model)
 }

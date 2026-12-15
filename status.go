@@ -1,7 +1,6 @@
 package devflow
 
 import (
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +17,7 @@ type statusBar struct {
 	savings           *savingsMeter
 	done              chan struct{}
 	workflow, shortID string
+	lastRole          string
 	last              []string
 	total             time.Duration
 	rendered          string
@@ -55,6 +55,7 @@ func (b *statusBar) reset(ctx sdk.Context) {
 	defer b.mu.Unlock()
 	b.stopLocked()
 	b.savings = nil
+	b.lastRole = ""
 	b.workflow, b.shortID, b.rendered, b.last, b.total = "", "", "", nil, 0
 	ctx.ClearStatus("devflow")
 }
@@ -113,7 +114,11 @@ func (b *statusBar) finish(ctx sdk.Context, child bool, err error) {
 	if err != nil && len(b.last) == 0 {
 		b.last = []string{"请求未完成"}
 	}
-	b.last = append(b.last, "累计 "+elapsed(b.total), a.role)
+	b.last = append(b.last, "累计 "+elapsed(b.total))
+	b.lastRole = a.role
+	if !child && b.shortID != "" {
+		b.lastRole = parentLabel
+	}
 	b.stopLocked()
 	// The command updates the queue phase after the child returns.
 	if !child {
@@ -126,6 +131,7 @@ func (b *statusBar) attach(w *work) {
 	defer b.mu.Unlock()
 	w.bar = b
 	b.savings = w.savings
+	b.lastRole = handoffLabel(w.lastHandoff())
 	b.last = nil
 	b.shortID = w.shortID()
 }
@@ -138,38 +144,70 @@ func (b *statusBar) update(ctx sdk.Context, w *work) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.workflow = w.progressBadge(w.phaseLabel())
+	if b.lastRole != parentLabel {
+		b.lastRole = handoffLabel(w.lastHandoff())
+	}
 	b.paintLocked(ctx, ctx.Width(), time.Now())
 }
 
+const parentLabel = "主会话"
+
 func (b *statusBar) line(width int, now time.Time) string {
-	parts := []string{b.workflow}
-	if b.active != nil {
-		parts = b.active.live(now)
-		if b.active.role == "" {
-			parts = append(parts, b.workflow)
+	role, action, extras := b.lastRole, b.workflow, b.last
+	if a := b.active; a != nil {
+		live := a.live(now)
+		role, action, extras = a.role, live[0], live[1:]
+		if role == "" && b.shortID != "" {
+			role = parentLabel
+			extras = append(extras, b.workflow)
 		}
-	} else {
-		parts = append(parts, b.last...)
+	} else if role == parentLabel {
+		// A chat reply does not complete another step of the old plan.
+		action = ""
+		extras = append(extras, b.workflow)
 	}
-	if label := b.savings.label(); label != "" {
-		// Keep the current action and TPS first, ahead of optional details.
-		pos := 1
-		if len(parts) > 1 && (strings.HasSuffix(parts[1], " TPS") || parts[1] == "TPS —") {
-			pos++
-		}
-		if width > 0 {
-			fits := func() bool { return tui.VisibleWidth(statusLine(0, parts[:pos]...))+3+tui.VisibleWidth(label) <= width }
-			if b.active == nil && !fits() {
-				parts[0] = strings.TrimPrefix(parts[0], "DevFlow · ")
-			}
-			if !fits() {
-				label = strings.TrimSuffix(strings.Replace(label, "省≈", "≈", 1), " tok")
-			}
-		}
-		parts = slices.Insert(parts, pos, label)
+
+	speed := ""
+	if len(extras) > 0 && (strings.HasSuffix(extras[0], " TPS") || extras[0] == "TPS —") {
+		speed, extras = extras[0], extras[1:]
 	}
-	parts = append(parts, b.shortID)
-	return statusLine(width, parts...)
+	savings := b.savings.label()
+	// Preserve the target role and complete measurements as space tightens.
+	fits := func() bool {
+		return width <= 0 || tui.VisibleWidth(statusLine(0, role, action, speed, savings)) <= width
+	}
+	if !fits() {
+		action = strings.TrimPrefix(action, "DevFlow · ")
+	}
+	if !fits() {
+		savings = strings.TrimSuffix(strings.Replace(savings, "省≈", "≈", 1), " tok")
+	}
+	if !fits() {
+		if _, target, ok := strings.Cut(role, " → "); ok {
+			role = "→ " + target
+		}
+	}
+	if !fits() {
+		if b.active != nil {
+			action = b.active.phase
+		} else {
+			action, _, _ = strings.Cut(action, " · ")
+		}
+	}
+	if !fits() {
+		// Single-space separators leave room for TPS and SoL in 40 columns.
+		var compact []string
+		for _, field := range []string{strings.TrimPrefix(role, "→ "), action, speed, savings} {
+			next := append(compact, field)
+			if field != "" && tui.VisibleWidth(strings.Join(next, " ")) <= width {
+				compact = next
+			}
+		}
+		return strings.Join(compact, " ")
+	}
+	parts := []string{role, action, speed, savings}
+	parts = append(parts, extras...)
+	return statusLine(width, append(parts, b.shortID)...)
 }
 
 func (b *statusBar) paintLocked(ctx sdk.Context, width int, now time.Time) {
