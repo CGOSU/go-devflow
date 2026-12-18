@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"devflow/internal/sol"
+	"devflow/internal/trace"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
@@ -49,7 +50,7 @@ func (e *efficiency) project(ctx sdk.Context, archive *sol.Archive, name string,
 	if len(text) <= sol.PreviewLimit && batch == nil {
 		return r
 	}
-	if checkActive(ctx, ctx.Cwd(), "codemode") != nil {
+	if e.archiveAccess(ctx, ctx.Cwd()) != nil {
 		return r
 	}
 	if shown := archive.Stage(ctx.ToolCallID(), name, text, batch); shown != text {
@@ -82,7 +83,7 @@ func (e *efficiency) lookup(ctx sdk.Context, cwd string, a *sol.Archive, name st
 	if a == nil || a != e.archive.Load() || ctx.Err() != nil {
 		return nil, errors.New("归档派发已失效")
 	}
-	if err := checkActive(ctx, cwd, "codemode"); err != nil {
+	if err := e.archiveAccess(ctx, cwd); err != nil {
 		return nil, err
 	}
 	return a.Lookup(name, raw)
@@ -105,7 +106,15 @@ func (s *child) settle(event map[string]any, name string) {
 		}
 		lines = append(lines, line)
 	}
-	usage := a.Settle(id, name, strings.Join(lines, "\n"), event["isError"] == false)
+	body := strings.Join(lines, "\n")
+	if name == sol.Direct {
+		details, _ := result["details"].(map[string]any)
+		if event["isError"] == false && details["recall"] == true {
+			s.eff.report(trace.Event{Event: "sol.recall", AfterBytes: len(body)})
+		}
+		return
+	}
+	usage := a.Settle(id, name, body, event["isError"] == false)
 	if line := s.eff.savings.preview(name, usage); s.bar != nil && line != "" {
 		s.previews = append(s.previews, line)
 	}

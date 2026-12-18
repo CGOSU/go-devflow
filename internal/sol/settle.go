@@ -40,7 +40,7 @@ func (a *Archive) Stage(id, name, body string, batch *Archive) string {
 		if item, ok := newItem(name, body); ok {
 			items = append(items, item)
 			size += item.Bytes
-			shown = preview(body, item.ID, name)
+			shown = preview(body, item.ID, name, a.Direct)
 			stats.Original, stats.Shown = len(body), len(shown)
 		}
 	}

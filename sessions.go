@@ -11,6 +11,7 @@ import (
 	"devflow/internal/policy"
 	"devflow/internal/project"
 	"devflow/internal/roles"
+	"devflow/internal/sol"
 	"devflow/internal/trace"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
@@ -96,9 +97,17 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 	} else {
 		options.ExcludeTools = []string{"mcp__*", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"}
 	}
+	if eff.cfg.ObservationPack && !slices.Contains(p.Tools, "codemode") && canBridge(ctx, p.Tools) {
+		eff.directSources = directSources(p.Tools, eff.cfg.Excluded)
+		if len(eff.directSources) > 0 && eff.archiveAccess(ctx, key.cwd) == nil {
+			eff.preview = true
+			options.Tools = append(options.Tools, sol.Direct)
+			options.CustomTools = append(options.CustomTools, eff.directTool(key.cwd))
+		}
+	}
 	recall := len(options.Tools) > 0 && (eff.cfg.ObservationPack || eff.cfg.Reducer)
 	if recall {
-		eff.pending = !eff.preview && ref.ID != ""
+		eff.resumeLeaf = ref.Leaf
 		options.Tools = append(options.Tools, "obs_recall")
 		options.CustomTools = append(options.CustomTools, eff.recallTool())
 	}
@@ -176,6 +185,9 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 		if !slices.Contains(state.ActiveTools, name) {
 			return nil, fmt.Errorf("PiG 未激活指定工具 %s", name)
 		}
+	}
+	if len(eff.directSources) > 0 && !slices.Contains(callable, sol.Direct) {
+		eff.preview = false
 	}
 	eff.id = state.SessionID
 	if eff.cfg.Compact {

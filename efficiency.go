@@ -17,6 +17,8 @@ import (
 type efficiency struct {
 	preview                      bool
 	bridge                       bool
+	directSources                []string
+	resumeLeaf                   string
 	archive                      atomic.Pointer[sol.Archive]
 	files                        *fileEvidence
 	bar                          *statusBar
@@ -94,10 +96,22 @@ func (s *child) pack(ctx context.Context, forecast int) {
 		return
 	}
 	e.pending = false
+	// A resumed child can still recall legacy edits. Only new results may
+	// create edits; never reproject an old full result after changing routes.
+	entries := projection.Entries
+	if e.resumeLeaf != "" {
+		for len(entries) > 0 {
+			entry := entries[0]
+			entries = entries[1:]
+			if entry.SourceEntry["id"] == e.resumeLeaf {
+				break
+			}
+		}
+	}
 	suffix, sends := 0, 0
 	var edits []trace.Event
-	for i := len(projection.Entries) - 1; i >= 0 && ctx.Err() == nil; i-- {
-		entry := projection.Entries[i]
+	for i := len(entries) - 1; i >= 0 && ctx.Err() == nil; i-- {
+		entry := entries[i]
 		for j := len(entry.Messages) - 1; j >= 0; j-- {
 			msg := entry.Messages[j]
 			if msg["role"] == "assistant" {

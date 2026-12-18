@@ -139,7 +139,7 @@ func confirm(ctx sdk.Context, title, text string) error {
 	return ctx.Err()
 }
 
-func checkActive(ctx sdk.Context, cwd, name string) error {
+func checkActive(ctx sdk.Context, cwd string, names ...string) error {
 	if ctx.Cwd() != cwd {
 		return errors.New("工作目录已改变")
 	}
@@ -151,10 +151,22 @@ func checkActive(ctx sdk.Context, cwd, name string) error {
 	if err != nil {
 		return err
 	}
-	if !trusted || !slices.Contains(active, name) {
+	if !authorizedTools(trusted, active, names) {
 		return errors.New("宿主已撤销授权")
 	}
 	return ctx.Err()
+}
+
+func authorizedTools(trusted bool, active, names []string) bool {
+	if !trusted || len(names) == 0 {
+		return false
+	}
+	for _, name := range names {
+		if !slices.Contains(active, name) {
+			return false
+		}
+	}
+	return true
 }
 
 // The documentation role receives no general shell. Git only sees explicit

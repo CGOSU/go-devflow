@@ -36,7 +36,7 @@ func TestDeveloperFirstPreview(t *testing.T) {
 			return
 		}
 		for _, v := range req.Tools {
-			if strings.HasPrefix(v.Function.Name, "devflow_obs_") {
+			if v.Function.Name == "devflow_obs" || strings.HasPrefix(v.Function.Name, "devflow_obs_") {
 				t.Error("direct archive tool")
 			}
 		}

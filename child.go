@@ -52,7 +52,7 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 			s.eff.files.reset()
 		}
 		if s.eff.preview {
-			s.eff.archive.Store(&sol.Archive{})
+			s.eff.archive.Store(&sol.Archive{Direct: len(s.eff.directSources) > 0})
 			defer s.eff.archive.Store(nil)
 		}
 		s.eff.emit = emit
@@ -178,7 +178,7 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 				if e["isError"] != false {
 					event.Status = "error"
 					s.failedTool = true
-				} else if event.ToolCallID != "" && len(s.evidence) < 64 {
+				} else if event.ToolName != sol.Direct && event.ToolCallID != "" && len(s.evidence) < 64 {
 					s.evidence = append(s.evidence, event.ToolCallID+":"+event.ToolName)
 					if (event.ToolName == "flow_edit" || event.ToolName == "flow_write") && len(s.evidence) < 64 {
 						result, _ := e["result"].(map[string]any)

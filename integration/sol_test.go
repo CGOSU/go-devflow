@@ -68,6 +68,10 @@ func TestRolePackingAndRecall(t *testing.T) {
 	}
 	dir := t.TempDir()
 	payload := strings.Repeat("text ", 2500) + "EVIDENCE_END"
+	plain := strings.Repeat("old ", 3000) + "OLD_UNPACKED"
+	if err := os.WriteFile(filepath.Join(dir, "plain.txt"), []byte(plain), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "data.txt"), []byte(payload), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -96,20 +100,26 @@ func TestRolePackingAndRecall(t *testing.T) {
 			if strings.Contains(history, "EVIDENCE_END") || id == "" {
 				t.Errorf("no packed projection, id=%s size=%d", id, len(history))
 			}
-			say(w, "OK")
+			// Leave a second full result old enough for packing, but restart
+			// before another prompt boundary can replace it.
+			invoke(w, "read", map[string]any{"path": "plain.txt"})
 		case 5:
-			if strings.Contains(history, "EVIDENCE_END") || !strings.Contains(history, handle.Load().(string)) {
+			invoke(w, "ls", map[string]any{"path": "."})
+		case 6:
+			say(w, "OK")
+		case 7:
+			if !strings.Contains(history, plain) || strings.Contains(history, "EVIDENCE_END") || !strings.Contains(history, handle.Load().(string)) {
 				t.Error("projection not restored")
 			}
 			invoke(w, "obs_recall", map[string]any{"id": handle.Load()})
-		case 6:
+		case 8:
 			if !strings.Contains(last, payload) {
 				t.Errorf("cannot recall: %.125s", last)
 			}
 			say(w, "OK")
-		case 7:
+		case 9:
 			invoke(w, "obs_recall", map[string]any{"id": handle.Load()})
-		case 8:
+		case 10:
 			if strings.Contains(history, "EVIDENCE_END") || !strings.Contains(last, "归档") {
 				t.Errorf("role isolation failed: %.120s", last)
 			}
@@ -122,12 +132,14 @@ func TestRolePackingAndRecall(t *testing.T) {
 	defer server.Close()
 	run, stop := host(t, dir, server.URL)
 	run("init", "init", "已创建")
-	// Without a script entry the legacy pack/obs_recall path remains active.
+	// Exercise an actual legacy context edit with both new entry points disabled.
 	config := filepath.Join(dir, ".devflow.json")
 	cfg, err := policy.Load(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.Sol.Excluded = []string{"devflow_obs"}
+	cfg.Sol.Ratio = new(float64) // make both old and new results economically eligible
 	for role, p := range cfg.Roles {
 		p.Tools = slices.DeleteFunc(p.Tools, func(t string) bool { return t == "codemode" })
 		cfg.Roles[role] = p

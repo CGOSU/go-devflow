@@ -21,7 +21,7 @@ func Handle(session, entry, text string) string {
 
 func (c Config) Eligible(name string) bool {
 	switch name {
-	case "", "codemode", "architect_codemode", "docs_codemode", "obs_recall":
+	case "", "codemode", "architect_codemode", "docs_codemode", "obs_recall", Direct:
 		return false
 	}
 	return c.ObservationPack && !slices.Contains(c.Excluded, name)

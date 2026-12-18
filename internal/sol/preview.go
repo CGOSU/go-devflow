@@ -18,6 +18,7 @@ const (
 	PreviewLimit    = 8192
 	ArchiveLimit    = 4 << 20
 	pageSize        = 4096
+	Direct          = "devflow_obs"
 	List            = "devflow_obs_list"
 	Search          = "devflow_obs_search"
 	Recall          = "devflow_obs_recall"
@@ -52,9 +53,13 @@ func excerpt(s string, hit int) string {
 	return out
 }
 
-func preview(s, id, name string) string {
+func preview(s, id, name string, direct bool) string {
 	head, tail := boundary(s, 1536), boundary(s, len(s)-1536)
-	parts := []string{fmt.Sprintf("[DevFlow 已精简 %s，原文 %d 字节，归档 %s]\ntools.devflow_obs_recall({id:%q,offset:0}) 或 tools.devflow_obs_search({id:%q,query:\"关键词\"})", name, len(s), id, id, id), s[:head], "…"}
+	hint := fmt.Sprintf(`tools.devflow_obs_recall({id:%q,offset:0}) 或 tools.devflow_obs_search({id:%q,query:"关键词"})`, id, id)
+	if direct {
+		hint = fmt.Sprintf(`devflow_obs({action:"recall",id:%q,offset:0}) 或 devflow_obs({action:"search",id:%q,query:"关键词"})`, id, id)
+	}
+	parts := []string{fmt.Sprintf("[DevFlow 已精简 %s，原文 %d 字节，归档 %s]\n%s", name, len(s), id, hint), s[:head], "…"}
 	var exit string
 	for line := range strings.SplitSeq(s[head:tail], "\n") {
 		if pos := exitStatus.FindStringIndex(line); pos != nil {
@@ -85,6 +90,7 @@ type Item struct {
 // Archive belongs to one role's single Prompt. No disk spill or eviction:
 // when full, return the original result rather than publishing a dead link.
 type Archive struct {
+	Direct  bool // Fixed when the dispatch starts; never re-render historical hints.
 	mu      sync.Mutex
 	items   []Item
 	bytes   int
