@@ -105,5 +105,8 @@ func (s *child) settle(event map[string]any, name string) {
 		}
 		lines = append(lines, line)
 	}
-	a.Settle(id, name, strings.Join(lines, "\n"), event["isError"] == false)
+	usage := a.Settle(id, name, strings.Join(lines, "\n"), event["isError"] == false)
+	if line := s.eff.savings.preview(name, usage); s.bar != nil && line != "" {
+		s.previews = append(s.previews, line)
+	}
 }

@@ -11,6 +11,24 @@ import (
 	"github.com/MichaelKinsy/PiG/extensions/sdk/tui"
 )
 
+func TestPreviewSavingsWithoutTracing(t *testing.T) {
+	m := newSavingsMeter(*sol.Defaults(), state.SoLSavings{Packed: 7})
+	if line := m.preview("read", sol.PreviewUsage{Original: 12001, Shown: 4003, Nested: 2}); !strings.Contains(line, "3001 → 预览 1001 · 省约 2000 tok（66.6%）") {
+		t.Fatal(line)
+	}
+	m.preview("codemode", sol.PreviewUsage{Original: 20000, Shown: 4000})
+	if line := m.preview("read", sol.PreviewUsage{Nested: 1}); line != "" {
+		t.Fatal(line)
+	}
+	restored := newSavingsMeter(*sol.Defaults(), m.snapshot())
+	for range 2 {
+		detail := restored.detail()
+		if !strings.Contains(detail, "首轮预览 2 次 · 嵌套归档 3 次") || !strings.Contains(detail, "8001 → 预览 2001 · 省约 6000 tok（75.0%）") || restored.snapshot().Total() != 6007 {
+			t.Fatal(detail)
+		}
+	}
+}
+
 func TestSavingsWithoutTracing(t *testing.T) {
 	// Two role sessions share one workflow, with no JSONL emitter.
 	m := newSavingsMeter(*sol.Defaults(), state.SoLSavings{})

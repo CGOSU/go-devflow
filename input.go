@@ -140,6 +140,10 @@ func renderRouteEntry(_ sdk.Context, entry map[string]any, _ sdk.EntryRenderOpti
 			lines = append(lines, "")
 			continue
 		}
+		if before, after, ok := strings.Cut(line, " · 省约 "); ok && strings.HasPrefix(before, "› ") && strings.Contains(before, " → 预览 ") && tui.VisibleWidth(line) > width {
+			lines = append(lines, tui.WrapTextWithAnsi(cleanLine(before), max(width, 1))...)
+			line = "  省约 " + after
+		}
 		lines = append(lines, tui.WrapTextWithAnsi(cleanLine(line), max(width, 1))...)
 	}
 	return lines, nil

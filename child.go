@@ -23,6 +23,7 @@ type child struct {
 	requested, sessionID, file string
 	evidence                   []string
 	failedTool                 bool
+	previews                   []string
 }
 
 func number(v any) *int64 {
@@ -65,6 +66,7 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 		text = delta + "\n" + text
 		emit(trace.Event{Event: "context.stale_read", SharedBytes: len(delta)})
 	}
+	s.previews = nil
 	s.evidence = nil
 	s.failedTool = false
 	var first, firstDelta *int64

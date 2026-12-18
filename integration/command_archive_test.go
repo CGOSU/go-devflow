@@ -31,6 +31,9 @@ func TestCommandArchive(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(fmt.Sprint(req.Messages), "省约") {
+			t.Error("UI usage leaked to provider")
+		}
 		last := fmt.Sprint(req.Messages[len(req.Messages)-1].Content)
 		code := func(s string) { invoke(w, "codemode", map[string]string{"code": s}) }
 		switch n.Add(1) {
@@ -75,6 +78,7 @@ func TestCommandArchive(t *testing.T) {
 	}
 	run, _ = host(t, dir, server.URL)
 	run("resume", "resume "+strings.TrimSuffix(filepath.Base(paths[0]), ".json"), "DevFlow")
+	run("stats", "status", "首轮预览 1 次 · 嵌套归档 1 次")
 	run("after", "developer-test restored", "DONE")
 	if n.Load() != 6 {
 		t.Fatal(n.Load())

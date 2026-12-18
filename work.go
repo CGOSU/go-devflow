@@ -292,6 +292,12 @@ func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text
 	})
 	if ctx.Mode() == "tui" {
 		w.bar.finish(ctx, true, err)
+		// Child tool cards are not rendered by the parent PiG terminal.
+		// Publish one display-only entry for this dispatch, never a model message.
+		if session := w.children[r]; session != nil && len(session.previews) != 0 {
+			showRouteEntry(ctx, strings.Join(session.previews, "\n"))
+			session.previews = nil
+		}
 	}
 	if err == nil && hash != "" {
 		if w.record.ProjectContext == nil {

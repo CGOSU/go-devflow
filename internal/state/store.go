@@ -23,6 +23,9 @@ import (
 type SoLSavings struct {
 	Packed, Reduced, Compacted int
 	Recalls, Fusions           int
+	// Packed includes both historical packages and first-response previews.
+	PreviewCount, NestedCount     int
+	OriginalTokens, PreviewTokens int
 }
 
 func (s SoLSavings) Total() int {
