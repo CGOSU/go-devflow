@@ -48,7 +48,7 @@ func (e *efficiency) scriptTool(cwd string, defs []sdk.ToolDefinition) sdk.ToolD
 const archiveHelp = ` 本次派发内可在脚本中用 await tools.devflow_obs_list({offset:0}) 列出已归档结果、devflow_obs_search({id,query,offset:0}) 字面搜索或 devflow_obs_recall({id,offset:0}) 按 UTF-8 字节取回历史文本。不是当前文件或验收凭证。`
 
 // This executor runs inside the extension, so its nested calls do not
-// produce separate host events. Only PiG's own call details are receipts.
+// produce separate host events. Only executor-generated details are receipts.
 func (s *child) scriptReceipts(event map[string]any, parent string) {
 	result, _ := event["result"].(map[string]any)
 	details, _ := result["details"].(map[string]any)

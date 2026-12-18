@@ -164,7 +164,7 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 			}
 			if e["type"] == "tool_execution_end" {
 				s.observeTool(e, event.ToolName)
-				if event.ToolName == "codemode" && s.eff != nil && s.eff.bridge {
+				if event.ToolName == "architect_codemode" || event.ToolName == "docs_codemode" || (event.ToolName == "codemode" && s.eff != nil && s.eff.bridge) {
 					s.scriptReceipts(e, event.ToolCallID)
 				}
 				event.Event = "tool.end"

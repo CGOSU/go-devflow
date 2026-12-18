@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -72,6 +73,10 @@ func (e *efficiency) queryTool(cwd string, role roles.Role, active []string) (sd
 			archive := e.archive.Load()
 			var batch sol.Archive
 			var count atomic.Int32
+			// Only the actual sandbox callbacks can add receipts. Neither script text
+			// nor archive lookups are evidence of a fresh query.
+			var mu sync.Mutex
+			var calls []map[string]string
 			var tools []codemode.Tool
 			if archive != nil {
 				for _, tool := range []string{sol.List, sol.Search, sol.Recall} {
@@ -101,6 +106,12 @@ func (e *efficiency) queryTool(cwd string, role roles.Role, active []string) (sd
 						if err := json.Unmarshal(raw, &args); err != nil {
 							return nil, err
 						}
+						status := "error"
+						defer func() {
+							mu.Lock()
+							defer mu.Unlock()
+							calls = append(calls, map[string]string{"name": query.Name, "status": status})
+						}()
 						result, err := query.Execute(fmt.Sprintf("%s-%d", ctx.ToolCallID(), n), args, signal, nil)
 						if err != nil {
 							return nil, err
@@ -108,6 +119,10 @@ func (e *efficiency) queryTool(cwd string, role roles.Role, active []string) (sd
 						if result.IsError {
 							return nil, errors.New("查询失败")
 						}
+						if err := signal.Err(); err != nil {
+							return nil, err
+						}
+						status = "ok"
 						var text strings.Builder
 						for _, part := range result.Content {
 							if part.Type == "text" {
@@ -152,7 +167,12 @@ func (e *efficiency) queryTool(cwd string, role roles.Role, active []string) (sd
 				r := sdk.AgentToolResult{Content: []sdk.ToolResultContent{{Type: "text", Text: body}}}
 				body = e.project(ctx, archive, name, r, &batch).Text()
 			}
-			return limitText(body), nil
+			if err := run.Err(); err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return sdk.AgentToolResult{Content: []sdk.ToolResultContent{{Type: "text", Text: limitText(body)}}, Details: map[string]any{"calls": calls}}, nil
 		},
 	}, nil
 }
