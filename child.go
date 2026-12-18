@@ -52,7 +52,7 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 			s.eff.files.reset()
 		}
 		if s.eff.preview {
-			s.eff.archive.Store(&sol.Archive{Direct: len(s.eff.directSources) > 0})
+			s.eff.archive.Store(&sol.Archive{Direct: len(s.eff.directSources) > 0, Architect: s.eff.architect})
 			defer s.eff.archive.Store(nil)
 		}
 		s.eff.emit = emit

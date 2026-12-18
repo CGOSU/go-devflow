@@ -71,7 +71,7 @@ func (e *efficiency) queryTool(cwd string, role roles.Role, active []string) (sd
 				}
 			}()
 			archive := e.archive.Load()
-			var batch sol.Archive
+			var batch sol.Batch
 			var count atomic.Int32
 			// Only the actual sandbox callbacks can add receipts. Neither script text
 			// nor archive lookups are evidence of a fresh query.
@@ -84,6 +84,7 @@ func (e *efficiency) queryTool(cwd string, role roles.Role, active []string) (sd
 						if count.Add(1) > 256 || signal.Err() != nil {
 							return nil, errors.New("已超出本次查询范围")
 						}
+						batch.Queried.Store(true)
 						value, err := e.lookup(ctx, cwd, archive, tool, raw)
 						if err != nil {
 							return nil, err
@@ -129,9 +130,9 @@ func (e *efficiency) queryTool(cwd string, role roles.Role, active []string) (sd
 								text.WriteString(part.Text)
 							}
 						}
-						if archive != nil && signal.Err() == nil && len(text.String()) > sol.PreviewLimit {
+						if archive != nil && signal.Err() == nil && archive.EligibleSize(text.Len()) {
 							if _, ok := e.archiveText(query.Name, result, true); ok {
-								batch.Capture(query.Name, text.String())
+								archive.Capture(&batch, query.Name, text.String())
 							}
 						}
 						return json.Marshal(text.String())
@@ -163,6 +164,10 @@ func (e *efficiency) queryTool(cwd string, role roles.Role, active []string) (sd
 				out = append(out, string(result.Value))
 			}
 			body := strings.Join(out, "\n")
+			if batch.Queried.Load() {
+				// Settle nested reads against the exact text the host will receive.
+				body = limitText(body)
+			}
 			if archive != nil && run.Err() == nil && onlyText {
 				r := sdk.AgentToolResult{Content: []sdk.ToolResultContent{{Type: "text", Text: body}}}
 				body = e.project(ctx, archive, name, r, &batch).Text()

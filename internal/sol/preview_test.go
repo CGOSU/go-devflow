@@ -79,9 +79,10 @@ func TestPreviewRoundTrip(t *testing.T) {
 }
 
 func TestStageRequiresUniqueSuccess(t *testing.T) {
-	var a, b Archive
+	var a Archive
+	var b Batch
 	raw := strings.Repeat("x", 10000)
-	b.Capture("read", raw)
+	a.Capture(&b, "read", raw)
 	shown := a.Stage("a", "codemode", raw, &b)
 	if len(a.items) != 0 || shown == raw {
 		t.Fatal("staged item visible or missing preview")
@@ -106,11 +107,25 @@ func TestStageRequiresUniqueSuccess(t *testing.T) {
 	}
 }
 
+func TestArchitectPreviewBoundary(t *testing.T) {
+	a := Archive{Architect: true}
+	for _, n := range []int{6<<10 + 1, 8 << 10, 8<<10 + 1} {
+		s := strings.Repeat("字", n/3) + strings.Repeat("a", n%3)
+		shown := a.Add("read", s)
+		var batch Batch
+		a.Capture(&batch, "read", s)
+		want := n > 8<<10
+		if !utf8.ValidString(shown) || (shown != s) != want || (len(batch.items) > 0) != want {
+			t.Fatal(n)
+		}
+	}
+}
+
 func TestPreviewBounds(t *testing.T) {
 	var a Archive
-	for _, size := range []int{PreviewLimit, PreviewLimit + 1, ArchiveLimit, ArchiveLimit + 1} {
+	for _, size := range []int{6 << 10, 6<<10 + 1, PreviewLimit, PreviewLimit + 1, ArchiveLimit, ArchiveLimit + 1} {
 		s := strings.Repeat("a", size)
-		if (a.Add("read", s) != s) != (size > PreviewLimit && size <= ArchiveLimit) {
+		if (a.Add("read", s) != s) != (size > 6<<10 && size <= ArchiveLimit) {
 			t.Fatal(size)
 		}
 	}

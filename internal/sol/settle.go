@@ -19,12 +19,12 @@ type PreviewUsage struct {
 
 // Stage reserves space before publishing a handle. No earlier handle can be
 // evicted by later output. The SDK tool-end event is the commit point.
-func (a *Archive) Stage(id, name, body string, batch *Archive) string {
-	if a == nil || a == batch || id == "" || strings.Contains(id, "/") {
+func (a *Archive) Stage(id, name, body string, batch *Batch) string {
+	if a == nil || id == "" || strings.Contains(id, "/") {
 		return body
 	}
 	if batch == nil {
-		batch = &Archive{}
+		batch = &Batch{}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -36,8 +36,8 @@ func (a *Archive) Stage(id, name, body string, batch *Archive) string {
 	}
 	stats := PreviewUsage{Nested: len(items)}
 	shown := body
-	if a.count+len(items) < maxItems && a.bytes+size+len(body) <= maxArchiveBytes {
-		if item, ok := newItem(name, body); ok {
+	if !batch.Queried.Load() && a.count+len(items) < maxItems && a.bytes+size+len(body) <= maxArchiveBytes {
+		if item, ok := a.newItem(name, body); ok {
 			items = append(items, item)
 			size += item.Bytes
 			shown = preview(body, item.ID, name, a.Direct)

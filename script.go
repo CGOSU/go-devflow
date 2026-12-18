@@ -81,7 +81,7 @@ func (e *efficiency) script(ctx sdk.Context, args map[string]any, defs []sdk.Too
 	if archive == nil {
 		return nil, errors.New("脚本派发已结束")
 	}
-	var batch sol.Archive
+	var batch sol.Batch
 	var serial atomic.Int32
 	var pending sync.RWMutex
 	var sequential sync.Mutex
@@ -149,6 +149,7 @@ func (e *efficiency) script(ctx sdk.Context, args map[string]any, defs []sdk.Too
 			}
 			switch name {
 			case sol.List, sol.Search, sol.Recall:
+				batch.Queried.Store(true)
 				value, err := e.lookup(ctx, ctx.Cwd(), archive, name, raw)
 				if err != nil {
 					return out, err
@@ -163,7 +164,7 @@ func (e *efficiency) script(ctx sdk.Context, args map[string]any, defs []sdk.Too
 				return out, err
 			}
 			if text, ok := e.archiveText(name, got, true); ok && signal.Err() == nil {
-				batch.Capture(name, text)
+				archive.Capture(&batch, name, text)
 			}
 			out.IsError = got.IsError
 			out.ToolCall = ai.ToolCall{ID: callID, Name: name}

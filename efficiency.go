@@ -16,6 +16,7 @@ import (
 // prompts. Never attach a global context handler to the parent conversation.
 type efficiency struct {
 	preview                      bool
+	architect                    bool
 	bridge                       bool
 	directSources                []string
 	resumeLeaf                   string

@@ -9,19 +9,21 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
 const (
-	maxArchiveBytes = 16 << 20
-	maxItems        = 256
-	PreviewLimit    = 8192
-	ArchiveLimit    = 4 << 20
-	pageSize        = 4096
-	Direct          = "devflow_obs"
-	List            = "devflow_obs_list"
-	Search          = "devflow_obs_search"
-	Recall          = "devflow_obs_recall"
+	maxArchiveBytes  = 16 << 20
+	maxItems         = 256
+	PreviewThreshold = 6 << 10
+	PreviewLimit     = 8 << 10
+	ArchiveLimit     = 4 << 20
+	pageSize         = 4096
+	Direct           = "devflow_obs"
+	List             = "devflow_obs_list"
+	Search           = "devflow_obs_search"
+	Recall           = "devflow_obs_recall"
 )
 
 var failure = regexp.MustCompile(`(?i)\b(fail(ed|ures?)?|fatal|panic)\b|(errors?|exception)\b|失败|出错|错误|异常`)
@@ -90,16 +92,25 @@ type Item struct {
 // Archive belongs to one role's single Prompt. No disk spill or eviction:
 // when full, return the original result rather than publishing a dead link.
 type Archive struct {
-	Direct  bool // Fixed when the dispatch starts; never re-render historical hints.
-	mu      sync.Mutex
-	items   []Item
-	bytes   int
-	count   int
-	pending map[string]pendingBatch
+	Direct    bool // Fixed when the dispatch starts; never re-render historical hints.
+	Architect bool
+	mu        sync.Mutex
+	items     []Item
+	bytes     int
+	count     int
+	pending   map[string]pendingBatch
 }
 
-func newItem(name, s string) (Item, bool) {
-	if len(s) <= PreviewLimit || len(s) > ArchiveLimit || !utf8.ValidString(s) {
+func (a *Archive) EligibleSize(n int) bool {
+	threshold := PreviewThreshold
+	if a.Architect {
+		threshold = PreviewLimit
+	}
+	return n > threshold && n <= ArchiveLimit
+}
+
+func (a *Archive) newItem(name, s string) (Item, bool) {
+	if !a.EligibleSize(len(s)) || !utf8.ValidString(s) {
 		return Item{}, false
 	}
 	var nonce [12]byte
@@ -108,18 +119,27 @@ func newItem(name, s string) (Item, bool) {
 	return Item{id, name, len(s), s}, true
 }
 
-func (a *Archive) Capture(name, s string) {
-	item, ok := newItem(name, s)
+// A script owns one batch. Parallel callbacks may query the live archive
+// but cannot see this batch's reads until the parent result is confirmed.
+type Batch struct {
+	Queried atomic.Bool
+	mu      sync.Mutex
+	items   []Item
+	bytes   int
+}
+
+func (a *Archive) Capture(b *Batch, name, s string) {
+	item, ok := a.newItem(name, s)
 	if !ok {
 		return
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if len(a.items) >= maxItems || a.bytes+len(s) > maxArchiveBytes {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.items) >= maxItems || b.bytes+len(s) > maxArchiveBytes {
 		return
 	}
-	a.items = append(a.items, item)
-	a.bytes += len(s)
+	b.items = append(b.items, item)
+	b.bytes += len(s)
 }
 
 type Query struct {

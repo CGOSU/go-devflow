@@ -39,7 +39,7 @@ func (e *efficiency) archiveText(name string, r sdk.AgentToolResult, nested bool
 	return text, !strings.Contains(text, sol.ReceiptPrefix)
 }
 
-func (e *efficiency) project(ctx sdk.Context, archive *sol.Archive, name string, r sdk.AgentToolResult, batch *sol.Archive) sdk.AgentToolResult {
+func (e *efficiency) project(ctx sdk.Context, archive *sol.Archive, name string, r sdk.AgentToolResult, batch *sol.Batch) sdk.AgentToolResult {
 	if archive == nil || archive != e.archive.Load() || ctx.Err() != nil {
 		return r
 	}
@@ -47,7 +47,7 @@ func (e *efficiency) project(ctx sdk.Context, archive *sol.Archive, name string,
 	if !ok {
 		return r
 	}
-	if len(text) <= sol.PreviewLimit && batch == nil {
+	if batch == nil && !archive.EligibleSize(len(text)) {
 		return r
 	}
 	if e.archiveAccess(ctx, ctx.Cwd()) != nil {
