@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"devflow/internal/sol"
 	"devflow/internal/trace"
@@ -14,6 +15,9 @@ import (
 // Each instance belongs to a single role session, including across multiple
 // prompts. Never attach a global context handler to the parent conversation.
 type efficiency struct {
+	preview                      bool
+	bridge                       bool
+	archive                      atomic.Pointer[sol.Archive]
 	files                        *fileEvidence
 	bar                          *statusBar
 	savings                      *savingsMeter
@@ -152,6 +156,10 @@ func (s *child) boundary(ctx context.Context) {
 }
 
 func (s *child) observeTool(event map[string]any, name string) {
+	if s.eff != nil && s.eff.preview {
+		s.settle(event, name)
+		return
+	}
 	if s.eff == nil || !s.eff.cfg.Eligible(name) || event["isError"] != false || event["parentToolCallId"] != nil {
 		return
 	}

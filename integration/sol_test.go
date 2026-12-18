@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"devflow/internal/policy"
 	"devflow/internal/state"
 	"devflow/internal/trace"
 )
@@ -120,6 +122,23 @@ func TestRolePackingAndRecall(t *testing.T) {
 	defer server.Close()
 	run, stop := host(t, dir, server.URL)
 	run("init", "init", "已创建")
+	// Without a script entry the legacy pack/obs_recall path remains active.
+	config := filepath.Join(dir, ".devflow.json")
+	cfg, err := policy.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for role, p := range cfg.Roles {
+		p.Tools = slices.DeleteFunc(p.Tools, func(t string) bool { return t == "codemode" })
+		cfg.Roles[role] = p
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
 	run("one", "architect first", "OK")
 	run("two", "architect second", "OK")
 	run("three", "architect third", "OK")

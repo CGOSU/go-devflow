@@ -11,13 +11,14 @@ import (
 	"unicode/utf8"
 
 	"devflow/internal/roles"
+	"devflow/internal/sol"
 	"github.com/MichaelKinsy/PiG/codemode"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
 // This uses PiG's VM, without the unrestricted model catalog or a nested
 // dispatcher. Only the read tools selected by both parent and role exist.
-func queryTool(cwd string, role roles.Role, active []string) (sdk.ToolDefinition, error) {
+func (e *efficiency) queryTool(cwd string, role roles.Role, active []string) (sdk.ToolDefinition, error) {
 	var queries []sdk.BuiltinTool
 	for _, name := range active {
 		var tool sdk.BuiltinTool
@@ -46,9 +47,13 @@ func queryTool(cwd string, role roles.Role, active []string) (sdk.ToolDefinition
 	if role == roles.Docs {
 		name = "docs_codemode"
 	}
+	help := ""
+	if e.preview {
+		help = archiveHelp
+	}
 	return sdk.ToolDefinition{
 		Name: name, Label: "本地只读查询", ExecutionMode: "sequential",
-		Description: "用 JavaScript 批量筛选本地只读查询。await tools.read({path: ...}) 等返回文本。用 text() 或 return 输出。无模型、Shell、MCP 和写入。最多 8 KiB。",
+		Description: "用 JavaScript 批量筛选本地只读查询。await tools.read({path: ...}) 等返回文本。用 text() 或 return 输出。无模型、Shell、MCP 和写入。最多 8 KiB。" + help,
 		Parameters:  sdk.Schema{"type": "object", "properties": map[string]any{"code": map[string]string{"type": "string"}}, "required": []string{"code"}},
 		Execute: func(ctx sdk.Context, p map[string]any) (any, error) {
 			if err := checkActive(ctx, cwd, "codemode"); err != nil {
@@ -64,8 +69,24 @@ func queryTool(cwd string, role roles.Role, active []string) (sdk.ToolDefinition
 				case <-run.Done():
 				}
 			}()
+			archive := e.archive.Load()
+			var batch sol.Archive
 			var count atomic.Int32
 			var tools []codemode.Tool
+			if archive != nil {
+				for _, tool := range []string{sol.List, sol.Search, sol.Recall} {
+					tools = append(tools, codemode.Tool{Name: tool, Description: archiveHelp, Execute: func(signal context.Context, raw json.RawMessage) (json.RawMessage, error) {
+						if count.Add(1) > 256 || signal.Err() != nil {
+							return nil, errors.New("已超出本次查询范围")
+						}
+						value, err := e.lookup(ctx, cwd, archive, tool, raw)
+						if err != nil {
+							return nil, err
+						}
+						return json.Marshal(value)
+					}})
+				}
+			}
 			for _, query := range queries {
 				tools = append(tools, codemode.Tool{Name: query.Name, Description: query.Description,
 					Execute: func(signal context.Context, raw json.RawMessage) (json.RawMessage, error) {
@@ -93,6 +114,11 @@ func queryTool(cwd string, role roles.Role, active []string) (sdk.ToolDefinition
 								text.WriteString(part.Text)
 							}
 						}
+						if archive != nil && signal.Err() == nil && len(text.String()) > sol.PreviewLimit {
+							if _, ok := e.archiveText(query.Name, result, true); ok {
+								batch.Capture(query.Name, text.String())
+							}
+						}
 						return json.Marshal(text.String())
 					}})
 			}
@@ -117,10 +143,16 @@ func queryTool(cwd string, role roles.Role, active []string) (sdk.ToolDefinition
 					out = append(out, part.Text)
 				}
 			}
+			onlyText := len(out) == len(result.Output)
 			if len(result.Value) > 0 {
 				out = append(out, string(result.Value))
 			}
-			return limitText(strings.Join(out, "\n")), nil
+			body := strings.Join(out, "\n")
+			if archive != nil && run.Err() == nil && onlyText {
+				r := sdk.AgentToolResult{Content: []sdk.ToolResultContent{{Type: "text", Text: body}}}
+				body = e.project(ctx, archive, name, r, &batch).Text()
+			}
+			return limitText(body), nil
 		},
 	}, nil
 }

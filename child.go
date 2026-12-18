@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"time"
 
+	"devflow/internal/sol"
 	"devflow/internal/trace"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
@@ -48,6 +49,10 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 	if s.eff != nil {
 		if s.eff.files != nil {
 			s.eff.files.reset()
+		}
+		if s.eff.preview {
+			s.eff.archive.Store(&sol.Archive{})
+			defer s.eff.archive.Store(nil)
 		}
 		s.eff.emit = emit
 		defer func() { s.eff.emit = nil }()
@@ -159,6 +164,9 @@ func (s *child) Prompt(ctx context.Context, text string, emit func(trace.Event))
 			}
 			if e["type"] == "tool_execution_end" {
 				s.observeTool(e, event.ToolName)
+				if event.ToolName == "codemode" && s.eff != nil && s.eff.bridge {
+					s.scriptReceipts(e, event.ToolCallID)
+				}
 				event.Event = "tool.end"
 				if at, ok := starts[event.ToolCallID]; ok {
 					ms := time.Since(at).Milliseconds()

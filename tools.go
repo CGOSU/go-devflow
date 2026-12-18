@@ -1,6 +1,7 @@
 package devflow
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -14,6 +15,10 @@ import (
 
 // Wrap PiG's own tools rather than implementing file replacement or shell execution.
 func guardedTool(cwd string, role roles.Role, name string, eff *efficiency) (sdk.ToolDefinition, error) {
+	return scopedTool(cwd, role, name, eff, "", nil)
+}
+
+func scopedTool(cwd string, role roles.Role, name string, eff *efficiency, id string, signal context.Context) (sdk.ToolDefinition, error) {
 	if !policy.Allowed(role, name) {
 		return sdk.ToolDefinition{}, errors.New("角色不允许该工具")
 	}
@@ -44,6 +49,14 @@ func guardedTool(cwd string, role roles.Role, name string, eff *efficiency) (sdk
 		props["then_run"] = sdk.Schema{"type": "object", "description": "可选，写入后确认并验证。失败保留改动。脚本内请分开调用。", "properties": sdk.Schema{"command": sdk.Schema{"type": "string", "minLength": 1}}, "required": []string{"command"}, "additionalProperties": false}
 	}
 	original := d.Execute
+	if signal != nil {
+		original = func(ctx sdk.Context, p map[string]any) (any, error) {
+			if err := signal.Err(); err != nil {
+				return nil, err
+			}
+			return d.ExecuteWith(ctx, id, p, signal, nil)
+		}
+	}
 	d.Name = "flow_" + name
 	d.ExecutionMode = "sequential"
 	d.PromptGuidelines = nil
@@ -60,12 +73,16 @@ func guardedTool(cwd string, role roles.Role, name string, eff *efficiency) (sdk
 				eff.files.mu.Lock()
 				defer eff.files.mu.Unlock()
 			}
+			archive := eff.archive.Load()
 			result, err := original(ctx, args)
 			if r, ok := result.(sdk.AgentToolResult); ok && err == nil {
 				if code, known := exitCode(r.StructuredContent); known && code == 0 && !r.IsError {
 					eff.files.validate(ctx, command)
 				}
-				return eff.reduce(ctx, command, r), nil
+				if signal != nil {
+					return r, nil
+				}
+				return eff.project(ctx, archive, "flow_bash", eff.reduce(ctx, command, r), nil), nil
 			}
 			return result, err
 		}
@@ -79,7 +96,7 @@ func guardedTool(cwd string, role roles.Role, name string, eff *efficiency) (sdk
 		if spec, present := args["then_run"]; present {
 			argsRun, _ := spec.(map[string]any)
 			command, _ = argsRun["command"].(string)
-			if !fuse || strings.TrimSpace(command) == "" || strings.Contains(ctx.ToolCallID(), "/") {
+			if signal != nil || !fuse || strings.TrimSpace(command) == "" || strings.Contains(ctx.ToolCallID(), "/") {
 				return nil, errors.New("当前调用不允许 then_run，请分开执行")
 			}
 			if err := checkActive(ctx, cwd, "bash"); err != nil {

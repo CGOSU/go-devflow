@@ -66,12 +66,19 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 			options.Tools = append(options.Tools, definition.Name)
 		case "codemode":
 			if role != roles.Developer {
-				query, err := queryTool(key.cwd, role, p.Tools)
+				eff.preview = eff.cfg.ObservationPack
+				query, err := eff.queryTool(key.cwd, role, p.Tools)
 				if err != nil {
 					return nil, err
 				}
 				options.CustomTools = append(options.CustomTools, query)
 				options.Tools = append(options.Tools, query.Name)
+				continue
+			}
+			if eff.cfg.ObservationPack && canBridge(ctx, p.Tools) {
+				eff.bridge = true
+				eff.preview = true
+				options.Tools = append(options.Tools, name)
 				continue
 			}
 			disable := false
@@ -91,9 +98,25 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 	}
 	recall := len(options.Tools) > 0 && (eff.cfg.ObservationPack || eff.cfg.Reducer)
 	if recall {
-		eff.pending = ref.ID != ""
+		eff.pending = !eff.preview && ref.ID != ""
 		options.Tools = append(options.Tools, "obs_recall")
 		options.CustomTools = append(options.CustomTools, eff.recallTool())
+	}
+	if eff.preview {
+		defs := slices.Clone(options.CustomTools)
+		for _, name := range p.Tools {
+			d, ok, err := queryDefinition(key.cwd, name)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				defs = append(defs, d.ToolDefinition)
+				options.CustomTools = append(options.CustomTools, eff.queryWrapper(key.cwd, d.ToolDefinition))
+			}
+		}
+		if eff.bridge {
+			options.CustomTools = append(options.CustomTools, eff.scriptTool(key.cwd, defs))
+		}
 	}
 	if len(options.Tools) == 0 {
 		options.NoTools = "all"
