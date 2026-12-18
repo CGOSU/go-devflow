@@ -65,12 +65,14 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 		}
 		return handled, nil
 	}
-	intent := queue.Detect(text, c.follow)
-	c.follow = ""
+	intent := c.takeIntent(text)
 	pending := c.work != nil && c.work.record.Plan.Current() != nil
 	var hint string
 	if intent.Continue {
 		hint = c.work.nextHint()
+		if hint == "" && c.work.completedQueue() {
+			hint = "队列已完成，未重新执行。可直接追问方案，或说明新任务。"
+		}
 	}
 	headingForModel := routingHeading(text)
 	if intent.Role == "" && !(intent.Continue && pending) && headingForModel == "" && hint == "" {
@@ -124,6 +126,16 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 		ctx.Notify("DevFlow · "+err.Error(), "error")
 	}
 	return handled, nil
+}
+
+func (c *controller) takeIntent(text string) queue.Intent {
+	intent := queue.Detect(text, c.follow)
+	c.follow = ""
+	// Never inherit the final executor's write access or replay a bare continue.
+	if intent == (queue.Intent{}) && c.work.completedQueue() && queue.ResultQuestion(text) {
+		return queue.Intent{Role: roles.Architect}
+	}
+	return intent
 }
 
 func autoHeading(h roles.Handoff) string {

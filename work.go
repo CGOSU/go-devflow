@@ -197,6 +197,14 @@ func (w *work) summary() string {
 	return summary + "\n" + id + "\n" + w.savings.detail()
 }
 
+func (w *work) completedQueue() bool {
+	if w == nil || w.broken || w.clarification != "" {
+		return false
+	}
+	p := &w.record.Plan
+	return p.Phase == queue.Done && p.Index == len(p.Tasks) && p.Index > 0 && p.Tasks[p.Index-1].Check != ""
+}
+
 func (w *work) nextHint() string {
 	if w == nil {
 		return ""
@@ -494,6 +502,13 @@ func (w *work) execute(run context.Context, ctx sdk.Context, single bool) (strin
 		}
 		if single {
 			break
+		}
+	}
+	if w.completedQueue() {
+		// Delivery is local. Keep each live role's next request append-only
+		// without copying messages or advancing its public handoff cursor.
+		for _, s := range w.children {
+			s.eff.afterDelivery = true
 		}
 	}
 	return p.Display(), nil

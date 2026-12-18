@@ -41,6 +41,17 @@ var (
 	planOnly     = regexp.MustCompile(`^(规划|设计)(一下|下)?实现(的)?(方案|思路|细节|流程|路径|步骤|方式|原理)|[?？]|(不|别|无需|禁止)(要|用|再|急着|需要)?(实现|写|改|修改|开发|执行|动)|只(看|分析|规划|设计|讨论|出方案)`)
 )
 
+// Require both a reference to the previous work and a question. This
+// fallback is only for an already delivered queue, never a request to run it.
+var resultQuestion = regexp.MustCompile(
+	`^(刚才|刚刚|上面|之前|前面|最后|这|那|上次)(的|那|这)?(个|次|份|种|一步)?(方案|设计|建议|实现|改动|修改|结果|任务|计划|步骤|做法)` +
+		`[^。！？?;；\n]{0,48}(有没有|能否|是否|有何|有啥|哪个|哪些|什么|吗|呢)[^。！？?;；\n]{0,32}[？?]?$`,
+)
+
+func ResultQuestion(text string) bool {
+	return resultQuestion.MatchString(strings.TrimSpace(text))
+}
+
 // Only consider the heading, never an example or code snippet in the body.
 func Detect(text string, previous roles.Role) Intent {
 	first, _, multiline := strings.Cut(strings.TrimSpace(text), "\n")

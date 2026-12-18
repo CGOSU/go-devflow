@@ -19,7 +19,8 @@ type efficiency struct {
 	architect                    bool
 	bridge                       bool
 	directSources                []string
-	resumeLeaf                   string
+	packAfter                    string
+	afterDelivery                bool
 	archive                      atomic.Pointer[sol.Archive]
 	files                        *fileEvidence
 	bar                          *statusBar
@@ -97,14 +98,14 @@ func (s *child) pack(ctx context.Context, forecast int) {
 		return
 	}
 	e.pending = false
-	// A resumed child can still recall legacy edits. Only new results may
-	// create edits; never reproject an old full result after changing routes.
+	// Previously delivered or restored results stay as sent. Only new
+	// entries may create edits; a missing boundary is not permission to pack.
 	entries := projection.Entries
-	if e.resumeLeaf != "" {
+	if e.packAfter != "" {
 		for len(entries) > 0 {
 			entry := entries[0]
 			entries = entries[1:]
-			if entry.SourceEntry["id"] == e.resumeLeaf {
+			if entry.SourceEntry["id"] == e.packAfter {
 				break
 			}
 		}
@@ -162,6 +163,22 @@ func estimateText(text string) int {
 func (s *child) boundary(ctx context.Context) {
 	e := s.eff
 	if e == nil || ctx.Err() != nil {
+		return
+	}
+	if e.afterDelivery {
+		e.afterDelivery = false
+		if e.pending {
+			leaf, err := e.manager.GetLeafID()
+			if err != nil || leaf == nil {
+				// Keep the fence until the old prefix can be identified.
+				e.afterDelivery = true
+			} else {
+				e.pending = false
+				e.packAfter = *leaf
+			}
+		}
+		// No speculative savings on a follow-up; window pressure still wins.
+		s.compactBeforePrompt(ctx, 0)
 		return
 	}
 	forecast := max(1, e.future) * max(1, min(8, e.turns/max(1, e.tasks)))

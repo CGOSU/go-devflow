@@ -81,6 +81,9 @@ func TestBudget(t *testing.T) {
 	if b.Decision(64000, 4000, 28000, 1, 12.5) != "" || b.Decision(64000, 4000, 28000, 5, 12.5) != "economic" {
 		t.Fatal("bad break-even")
 	}
+	if b.Decision(64000, 4000, 28000, 0, 1) != "" || b.Decision(38000, 4000, 28000, 0, 1) != "pressure" {
+		t.Fatal("follow-up must retain pressure protection without speculative compaction")
+	}
 	b.Debt = 100000
 	if b.Decision(64000, 4000, 28000, 5, 12.5) != "" || b.Decision(38000, 4000, 28000, 1, 12.5) != "pressure" {
 		t.Fatal("debt or pressure ignored")

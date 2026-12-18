@@ -107,7 +107,7 @@ func (w *work) openChild(ctx sdk.Context, role roles.Role, key scope, p policy.P
 	}
 	recall := len(options.Tools) > 0 && (eff.cfg.ObservationPack || eff.cfg.Reducer)
 	if recall {
-		eff.resumeLeaf = ref.Leaf
+		eff.packAfter = ref.Leaf
 		options.Tools = append(options.Tools, "obs_recall")
 		options.CustomTools = append(options.CustomTools, eff.recallTool())
 	}
