@@ -1,0 +1,14 @@
+{
+  "packages": [
+    {
+      "source": "git:github.com/samber/cc-skills-golang@545e9d9aaf00df6a5ac8ff6c7bb3f977a6621bbf",
+      "skills": [
+        "skills/golang-code-style/SKILL.md",
+        "skills/golang-testing/SKILL.md"
+      ],
+      "extensions": [],
+      "prompts": [],
+      "themes": []
+    }
+  ]
+}

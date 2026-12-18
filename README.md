@@ -231,6 +231,8 @@ export DEVFLOW_TRACE_DIR="$HOME/.local/state/devflow/traces"
 
 ## 构建与验证
 
+在源码仓库根目录核对并信任 `mise.toml` 后，可以用 `mise run dev` 从源码启动交互终端，或用 `mise run build` 生成 `dist/` 下的本机发行包。PiG 按目录名识别源码扩展，开发时仓库目录须名为 `devflow`。两个入口默认调用 `PATH` 中的 `pig`，也可用 `PIG_BIN` 指定 PiG 0.9.0 可执行文件的绝对路径。构建不需要模型凭据。下面的原生命令仍可独立使用。
+
 本机已验证 macOS arm64、Go 1.27.4、PiG 0.9.0 和对应 SDK。构建使用 PiG Piglet 的 fused 模式，将 Go 扩展编进宿主。运行该扩展无需 Node，另行启用的外部插件或项目命令可能有自己的依赖。
 
 ```sh
@@ -244,3 +246,11 @@ PIG_BIN="$PWD/dist/devflow" DEVFLOW_BUILT=1 go test -count=1 ./integration
 ```
 
 构建脚本仅写入临时目录和 dist，生成可执行文件、带 PiG 许可说明的压缩包和校验文件。未设置 PIG_BIN 时跳过宿主集成测试。集成测试启动真实 PiG RPC、临时项目和本机模拟模型，验证请求前缀、工具声明、写入、测试、指定路径提交、权限拒绝、中断处理和跨进程恢复。线上模型的缓存命中率和速度需要用实际负载测量。
+
+### AI 验证
+
+修改后先核对差异和任务定义，确认可信后用 `mise tasks --hidden` 核对入口。按需用 `mise run fmt -- path/to/file.go` 格式化本次可写文件。只有整个包都允许修改时才用 `mise run fix -- ./internal/trace`（仅将 `interface{}` 替换为 `any` 并排版）。
+
+用 `mise run lint -- ./internal/trace` 检查 gofmt、类型和 go vet，再用 `mise run test -- ./internal/trace -run '^TestTraceRotationAndFailure$' -v` 验证对应行为，确认确有用例运行。把示例替换为改动包、受影响调用方及相关用例。宿主通过进程加载扩展，不能仅按 Go 导入关系筛选；涉及宿主时显式设置 `PIG_BIN` 并测试 `./integration`。
+
+失败后定位、定向修复并复验，提交前核对最终差异及结果。发布前、共享测试基础设施变更或影响范围不明时，用 `mise run check` 执行模块校验、全量 lint 和竞态测试；发布前还要按上面的命令构建并验证发行产物。报告失败及未执行的检查。
