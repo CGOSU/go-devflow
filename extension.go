@@ -195,7 +195,10 @@ func (c *controller) dispatch(ctx sdk.Context, action, body string, route trace.
 	}
 	if action == "init" {
 		if c.work != nil {
-			return errors.New("初始化前请先结束当前工作流")
+			if c.work.record.Plan.Current() == nil && !c.work.config.Persist && !c.work.broken {
+				return errors.New("当前是内存会话。请先保留所需结论，用 /devflow reset 结束角色会话，再用 /devflow init 初始化。")
+			}
+			return errors.New("初始化前请先用 /devflow status 核对并结束当前工作流")
 		}
 		if err := policy.Init(ctx.Cwd()); err != nil {
 			return err
@@ -271,8 +274,12 @@ func (c *controller) dispatch(ctx sdk.Context, action, body string, route trace.
 	if action != "share" {
 		c.follow = ""
 		p := w.record.Plan
-		if err == nil && p.Phase == queue.Done && len(p.Tasks) == 1 && p.Tasks[0].Check == "" {
-			c.follow = p.Tasks[0].Role
+		if err == nil && len(p.Tasks) == 1 && p.Tasks[0].Check == "" {
+			role := p.Tasks[0].Role
+			// Only the read-only architect may receive a short clarification.
+			if p.Phase == queue.Done || (p.Phase == queue.Review && role == roles.Architect && w.children[role] != nil && !w.children[role].failedTool) {
+				c.follow = role
+			}
 		}
 	}
 	return err
@@ -373,6 +380,7 @@ func (w *work) handle(run context.Context, ctx sdk.Context, action, body string,
 				return err
 			}
 			*plan = proposed
+			w.clarification = ""
 			w.record.Brief = ""
 		} else {
 			if err := w.propose(run, ctx, body); err != nil {
@@ -386,7 +394,7 @@ func (w *work) handle(run context.Context, ctx sdk.Context, action, body string,
 		if err := w.save(ctx); err != nil {
 			return err
 		}
-		reply(plan.Display() + "\n核对后使用 /devflow run 或 next")
+		reply(plan.Display() + "\n核对后用 /devflow next 执行一步，或用 /devflow run 执行剩余步骤。")
 		return nil
 	default:
 		if plan.Current() != nil {

@@ -21,20 +21,21 @@ import (
 const handoffBudget = 1600
 
 type work struct {
-	bar      *statusBar
-	savings  *savingsMeter
-	extra    supplementalRuntime
-	key      scope
-	config   policy.Config
-	active   []string
-	record   state.Record
-	store    state.Store
-	release  func()
-	dir      string
-	flow     *roles.Workflow
-	log      *trace.Log
-	children map[roles.Role]*child
-	broken   bool
+	bar           *statusBar
+	savings       *savingsMeter
+	extra         supplementalRuntime
+	key           scope
+	config        policy.Config
+	active        []string
+	record        state.Record
+	store         state.Store
+	release       func()
+	dir           string
+	flow          *roles.Workflow
+	log           *trace.Log
+	children      map[roles.Role]*child
+	broken        bool
+	clarification string // outstanding plan command, never a replay token
 }
 
 func (k scope) signature() string {
@@ -196,10 +197,40 @@ func (w *work) summary() string {
 	return summary + "\n" + id + "\n" + w.savings.detail()
 }
 
+func (w *work) nextHint() string {
+	if w == nil {
+		return ""
+	}
+	if w.broken {
+		return "检查点异常，已停止。请重新打开项目核对持久状态"
+	}
+	if w.clarification != "" {
+		return "规划仍待确认，请用 /devflow " + w.clarification + " <补充说明> 回答。"
+	}
+	p := w.record.Plan
+	switch p.Phase {
+	case queue.Review:
+		if len(p.Tasks) == 1 && p.Tasks[0].Check == "" {
+			role := p.Tasks[0].Role
+			if role == roles.Architect && w.children[role] != nil && !w.children[role].failedTool {
+				return "请用 /devflow architect <补充说明> 回答。"
+			}
+			return "未自动重试。核对后用 /devflow " + string(role) + " <补充说明> 接着处理。"
+		}
+	case queue.Unknown:
+		return "结果未知，不会自动重试。请先用 /devflow status 核对副作用。"
+	case queue.Blocked:
+		return "当前步骤受阻。请用 /devflow status 核对，确认可以重试后再用 /devflow continue。"
+	}
+	return ""
+}
+
 func (w *work) status() string {
 	text := w.summary() + "\n" + w.record.Plan.Display()
 	if w.record.Plan.Phase == queue.Unknown && !w.broken {
 		text += "\n核对结果后使用 /devflow retry --confirm-unknown 或 /devflow reset"
+	} else if hint := w.nextHint(); hint != "" {
+		text += "\n" + hint
 	}
 	return text
 }
@@ -249,6 +280,7 @@ func (w *work) forget(r roles.Role) {
 }
 
 func (w *work) dispatch(run context.Context, ctx sdk.Context, r roles.Role, text string) (string, error) {
+	w.clarification = ""
 	p := w.config.Resolve(r, w.active, w.key.provider, w.key.model, w.key.thinking)
 	p.Thinking = policy.Effort(r, p.Thinking, text)
 	if s := w.children[r]; s != nil && s.eff != nil {
@@ -339,6 +371,7 @@ func (w *work) propose(run context.Context, ctx sdk.Context, goal string) error 
 		if old.Current() != nil {
 			command = "replan"
 		}
+		w.clarification = command
 		return fmt.Errorf("架构师待确认 · %s\n请用 /devflow %s <补充说明> 继续规划", cleanLine(question), command)
 	}
 	plan, err := queue.Decode(goal, answer)
@@ -426,6 +459,9 @@ func (w *work) execute(run context.Context, ctx sdk.Context, single bool) (strin
 					answer += "\n" + w.record.Brief
 				} else if len(handoff.Pending) > 0 {
 					p.Phase = queue.Review
+				}
+				if p.Phase == queue.Review {
+					answer += "\n" + w.nextHint()
 				}
 				task.Summary = w.record.Brief
 			}

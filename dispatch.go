@@ -125,11 +125,15 @@ func (c *controller) delegate(ctx sdk.Context, args map[string]any) (any, error)
 	// An explicit role answer is displayed to the user; the parent receives
 	// the bounded public handoff, never the private transcript.
 	if ctx.Mode() == "tui" && answer != "" {
-		showRouteEntry(ctx, answer)
+		// PiG also renders the tool result. Only add a plan entry when the
+		// bounded public result would omit part of the plan.
+		if action != "plan" || queue.Bound(answer) != answer {
+			showRouteEntry(ctx, answer)
+		}
 		c.bar.begin(ctx, "", "", "")
 	}
 	if action == "plan" {
-		return "已生成待审计划，请用户核对后执行 /devflow next 或 /devflow run。\n" + queue.Bound(answer), nil
+		return "已生成待审计划，请用户核对后执行 /devflow next 或 /devflow run。\n" + queue.Bound(c.work.record.Plan.Display()), nil
 	}
 	return c.work.coordinatorStatus() + "\n已派发，请勿重复调用。", nil
 }

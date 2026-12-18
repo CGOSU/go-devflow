@@ -1,8 +1,11 @@
 package devflow
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 
+	"devflow/internal/policy"
 	"devflow/internal/queue"
 	"devflow/internal/roles"
 	"devflow/internal/trace"
@@ -65,8 +68,12 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 	intent := queue.Detect(text, c.follow)
 	c.follow = ""
 	pending := c.work != nil && c.work.record.Plan.Current() != nil
+	var hint string
+	if intent.Continue {
+		hint = c.work.nextHint()
+	}
 	headingForModel := routingHeading(text)
-	if intent.Role == "" && !(intent.Continue && pending) && headingForModel == "" {
+	if intent.Role == "" && !(intent.Continue && pending) && headingForModel == "" && hint == "" {
 		return nil, nil
 	}
 	// After accepting the task, even a failure must not replay it in the
@@ -74,6 +81,10 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 	trusted, err := ctx.IsProjectTrusted()
 	if err != nil || !trusted {
 		return nil, nil
+	}
+	if hint != "" {
+		ctx.Notify(hint, "info")
+		return handled, nil
 	}
 	ev := trace.Event{Event: "route.decision", Status: "rules"}
 
@@ -102,6 +113,11 @@ func (c *controller) input(ctx sdk.Context, event map[string]any) (any, error) {
 	heading, action := autoHeading(handoff), string(intent.Role)
 	if intent.Plan {
 		heading, action = "› 交接规划  "+handoffLabel(handoff), "plan"
+	}
+	if intent.Role != roles.Architect && (c.work == nil || !c.work.config.Persist) {
+		if _, err := os.Lstat(filepath.Join(ctx.Cwd(), policy.Filename)); os.IsNotExist(err) {
+			heading += " · 未初始化，仅可读取"
+		}
 	}
 	showRouteEntry(ctx, heading+"  "+text)
 	if err := c.dispatch(ctx, action, text, ev, func(answer string) { showRouteEntry(ctx, answer) }); err != nil {

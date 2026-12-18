@@ -31,6 +31,10 @@ type Intent struct {
 }
 
 var (
+	// An explicit port request may follow background context. It is a
+	// read-only planning intent, never authorization to change either project.
+	portRequest  = regexp.MustCompile(`(^|[，,。；;]\s*(你?看(一下)?(之)?后|然后|再)?(请你?|麻烦你?)?帮我)(把[^，,。；;？?]{1,32})?移植(一下)?到\s*[^，,。；;？?\s]`)
+	choice       = regexp.MustCompile(`^(选(择)?\s*([a-z]|[1-9]|第[一二三四五六七八九]个)|第[一二三四五六七八九1-9]个(方案|建议|选项)?呢[？?]?)$`)
 	planAndBuild = regexp.MustCompile(`^(规划|设计)(一下|下)?[、,， ]*(然后|之后|并且|并|再|后|且|后再)?[、,， ]*(实现|开发|落地|实施|执行)|^plan\s+(and|then)\s+(implement|build)\b`)
 	byAdvice     = regexp.MustCompile(`^(按(照)?|照着?)(你(的)?|上面(的)?|刚才(的)?|之前(的)?|架构师(的)?|这个|该)*(建议|方案|计划)`)
 	proceed      = regexp.MustCompile(`^(啦|来|做|开始|继续|推进|来做|办|走|来执行)?吧?$|^.{0,36}(实现|实施|落地|开发|修改|修复|调整|对接|完成|处理|推进|执行|改掉|改一下|做完|做了|开工)`)
@@ -39,7 +43,7 @@ var (
 
 // Only consider the heading, never an example or code snippet in the body.
 func Detect(text string, previous roles.Role) Intent {
-	first, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	first, _, multiline := strings.Cut(strings.TrimSpace(text), "\n")
 	task := leadIn.ReplaceAllString(strings.ToLower(strings.TrimSpace(first)), "")
 	task = strings.TrimRight(task, "。.!！ ")
 	switch task {
@@ -47,6 +51,9 @@ func Detect(text string, previous roles.Role) Intent {
 		return Intent{Role: previous, Continue: true}
 	}
 	task = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(task, "继续"), "接着"))
+	if previous == roles.Architect && !multiline && choice.MatchString(task) {
+		return Intent{Role: roles.Architect}
+	}
 	if question.MatchString(task) {
 		return Intent{Role: roles.Architect}
 	}
@@ -55,6 +62,9 @@ func Detect(text string, previous roles.Role) Intent {
 		return Intent{Role: roles.Architect, Plan: proceed.MatchString(tail) && !planOnly.MatchString(task)}
 	}
 	switch {
+	case portRequest.MatchString(task):
+		review := !planOnly.MatchString(task) && !strings.ContainsAny(task, "「」“”\"‘’") && !strings.Contains(task, "不要")
+		return Intent{Role: roles.Architect, Plan: review}
 	case planAndBuild.MatchString(task) && !planOnly.MatchString(task):
 		return Intent{Role: roles.Architect, Plan: true}
 	case inspect.MatchString(task):

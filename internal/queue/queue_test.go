@@ -121,6 +121,29 @@ func TestHandoffIntent(t *testing.T) {
 	}
 }
 
+func TestConversationalHandoffs(t *testing.T) {
+	for _, s := range []string{"我的pi-devflow pi插件版又更新了，感觉这一版很棒，你看之后帮我移植到go的版本里来，另外，我感觉go版的使用上不如pi插件的版的好用你看看是哪里出了问题", "插件刚更新了，请帮我把这版移植到 Go", "先看一下，然后帮我移植到 Go 版"} {
+		if got := Detect(s, ""); got != (Intent{Role: roles.Architect, Plan: true}) {
+			t.Errorf("no review plan: %q %+v", s, got)
+		}
+	}
+	for _, s := range []string{"选 A", "选择第二个", "第二个方案呢？"} {
+		if got := Detect(s, roles.Architect); got != (Intent{Role: roles.Architect}) {
+			t.Errorf("lost follow-up %q: %+v", s, got)
+		}
+		for _, prev := range []roles.Role{"", roles.Developer, roles.Docs} {
+			if got := Detect(s, prev); got != (Intent{}) {
+				t.Errorf("unintended %q: %+v", s, got)
+			}
+		}
+	}
+	for _, s := range []string{"选 A 并执行", "选 A\n修复文件", "我在讨论「帮我移植到 Go」", "不要帮我移植到 Go", "帮我移植到 Go 吗？", "这句话是例子：帮我移植到 Go", "不要修改，帮我移植到 Go", "谢谢\n请帮我移植到 Go"} {
+		if got := Detect(s, roles.Architect); got.Plan || got.Role == roles.Developer || got.Role == roles.Docs {
+			t.Errorf("unsafe %q: %+v", s, got)
+		}
+	}
+}
+
 func TestPlanClarification(t *testing.T) {
 	if got := Clarification(`{"clarify":" 范围？ "}`); got != "范围？" {
 		t.Fatal(got)

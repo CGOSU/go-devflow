@@ -174,6 +174,7 @@ func TestRestrictedScriptAndUnknownOutcome(t *testing.T) {
 	run("arch", "auto 分析文件", "OK")
 	run("dev", "auto 运行命令", "refused")
 	run("review", "status", "需核对")
+	run("direction", "status", "核对后用 /devflow developer-test")
 	if _, err := os.Stat(filepath.Join(dir, "denied.txt")); !os.IsNotExist(err) {
 		t.Fatal("command was not refused")
 	}
