@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 pig_bin=${PIG_BIN:-pig}
 "$pig_bin" version | grep -qx 'pig: 0.9.0' || { echo 'This build requires PiG 0.9.0' >&2; exit 1; }
 stage=$(mktemp -d)
-trap 'rm -r "$stage"' EXIT
+trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/devflow" dist
 cp packaging/piglet.yaml "$stage/"
 cp go.mod go.sum "$stage/devflow/"

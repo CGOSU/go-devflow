@@ -4,21 +4,34 @@ DevFlow 是 PiG 0.9.0 的 Go 扩展，采用**单主会话职责切角 + 显式�
 
 日常开发无需先初始化项目，所有对话、思考过程、流式正文和原生工具卡片（`read`/`edit`/`write`/`bash`/`codemode`）都在 PiG 主会话中实时可见。
 
-## 快速开始
+## 快速开始（从源码到使用）
 
-从源码启动 PiG（仓库目录须名为 `devflow`）：
+### 方式 1：安装到全局 `pig`（推荐，改源码即生效）
+
+在仓库根目录执行一次安装：
 
 ```sh
-mise run dev
-# 或直接启动
-pig -e /Users/cgosu/code/Go/devflow -e builtin:codemode
+pig install .
+# 或使用 mise
+mise run install
 ```
 
-构建独立 fused 发行版并运行：
+之后在**任意项目目录**直接运行 `pig` 即可自动加载 DevFlow，无需传 `-e` 参数：
+
+```sh
+cd /path/to/your-project
+pig
+```
+
+- 修改 DevFlow Go 源码后，在 `pig` 里执行 `/reload`（或重开 `pig`）即可自动重编译生效；
+- 如需卸载：在仓库目录执行 `pig remove .`（或 `mise run uninstall`）；
+- 若仅想临时试用而不写入全局配置，可在仓库目录执行 `mise run dev`。
+
+### 方式 2：构建独立融合发行包（可选）
 
 ```sh
 mise run build
-/Users/cgosu/code/Go/devflow/dist/devflow -e builtin:codemode
+./dist/devflow
 ```
 
 ## 核心工具与角色

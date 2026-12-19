@@ -1,5 +1,5 @@
 name: devflow
-description: 按角色复用会话的开发工作流
+description: 单主会话职责协作与扁平工作流扩展
 extensions:
   - name: devflow
     origins: [local:./devflow]
