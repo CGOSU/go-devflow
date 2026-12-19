@@ -159,6 +159,7 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		if stopped {
 			// User can still ask read-only questions while stopped; tool_call enforces read-only.
 		}
+		c.savings.beginTurn()
 		c.bar.begin(ctx, c.statusRoleLabel(), c.statusModelLabel(ctx), c.statusProgressLabel())
 		return nil, nil
 	})
@@ -168,6 +169,9 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		c.mu.Unlock()
 		c.bar.finish(ctx, nil)
 		c.refreshStatus(ctx)
+		if notice := c.savings.finishTurnNotice(); notice != "" {
+			ctx.Notify(notice, "info")
+		}
 		return nil, nil
 	})
 	e.OnEvent("agent_settled", c.onAgentSettled)
@@ -460,6 +464,7 @@ func (c *controller) onToolResult(ctx sdk.Context, ev map[string]any) (any, erro
 		if preview, item, usage, ok := c.obs.Store(toolName, text, isArch); ok {
 			modifiedContent = []map[string]any{{"type": "text", "text": preview}}
 			c.savings.recordPreview(usage)
+			c.refreshStatus(ctx)
 			c.recordTrace(trace.Event{
 				Event:       "obs.preview",
 				ToolName:    toolName,
@@ -597,8 +602,10 @@ func (c *controller) statusSummary(ctx sdk.Context) string {
 		roleLine += " · 已停止自动执行"
 	}
 	lines = append(lines, roleLine)
+	previewEnabled := true
 	if cfg, err := c.effectiveConfig(ctx.Cwd()); err == nil {
-		lines = append(lines, fmt.Sprintf("工作流策略：%s · 首轮预览：%v", cfg.Mode(), cfg.PreviewEnabled()))
+		previewEnabled = cfg.PreviewEnabled()
+		lines = append(lines, fmt.Sprintf("工作流策略：%s · 首轮预览：%v", cfg.Mode(), previewEnabled))
 	}
 	if wf != nil {
 		lines = append(lines, wf.Display())
@@ -608,7 +615,7 @@ func (c *controller) statusSummary(ctx sdk.Context) string {
 	if hasHandoff {
 		lines = append(lines, "跨会话交接：已就绪（运行 /devflow fresh 确认并切换新会话）")
 	}
-	if detail := c.savings.detail(); detail != "" {
+	if detail := c.savings.detail(previewEnabled); detail != "" {
 		lines = append(lines, detail)
 	}
 	return strings.Join(lines, "\n")

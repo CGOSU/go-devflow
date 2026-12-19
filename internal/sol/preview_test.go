@@ -31,6 +31,9 @@ func TestArchiveStoreAndLookup(t *testing.T) {
 	if !strings.Contains(preview, item.ID) || !strings.Contains(preview, "fatal: boom at module.go:42") || !strings.Contains(preview, "exit code 1") {
 		t.Fatalf("preview missing expected excerpts:\n%s", preview)
 	}
+	if !strings.Contains(preview, "省≈") || !strings.Contains(preview, "tok (-") || !strings.Contains(preview, "KiB →") {
+		t.Fatalf("preview header missing token savings summary:\n%s", preview)
+	}
 	if usage.Original != len(body) || usage.Shown != len(preview) || usage.Shown >= usage.Original {
 		t.Fatalf("unexpected usage: %+v", usage)
 	}

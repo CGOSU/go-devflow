@@ -52,6 +52,7 @@ func TestActivityLiveAndFinalMetrics(t *testing.T) {
 
 func TestStatusBarCompactWidthAndSavings(t *testing.T) {
 	m := newSavingsMeter()
+	m.beginTurn()
 	m.recordPreview(sol.PreviewUsage{Original: 16000, Shown: 4000})
 	if m.saved() != 3000 {
 		t.Fatalf("expected 3000 saved tokens, got %d", m.saved())
@@ -63,11 +64,24 @@ func TestStatusBarCompactWidthAndSavings(t *testing.T) {
 		last:     []string{"42.0 TPS", "累计 3.0s"},
 	}
 	wide := b.line(120, time.Now())
-	if !strings.Contains(wide, "开发测试") || !strings.Contains(wide, "42.0 TPS") || !strings.Contains(wide, "预览省≈3.0k tok") {
+	if !strings.Contains(wide, "开发测试") || !strings.Contains(wide, "42.0 TPS") || !strings.Contains(wide, "↓省≈3.0k tok (-75%)") {
 		t.Fatalf("unexpected wide status line: %s", wide)
 	}
 	narrow := b.line(40, time.Now())
 	if tui.VisibleWidth(narrow) > 40 {
 		t.Fatalf("narrow line exceeds width 40: %q (%d)", narrow, tui.VisibleWidth(narrow))
+	}
+	notice1 := m.finishTurnNotice()
+	if !strings.Contains(notice1, "本轮精简 1 次") || !strings.Contains(notice1, "省≈3.0k tok (-75%)") {
+		t.Fatalf("unexpected first turn notice: %s", notice1)
+	}
+	if again := m.finishTurnNotice(); again != "" {
+		t.Fatalf("expected empty notice on second call, got: %s", again)
+	}
+	m.beginTurn()
+	m.recordPreview(sol.PreviewUsage{Original: 8000, Shown: 2000})
+	notice2 := m.finishTurnNotice()
+	if !strings.Contains(notice2, "本轮精简 1 次") || !strings.Contains(notice2, "本会话累计省≈4.5k tok") {
+		t.Fatalf("unexpected cumulative turn notice: %s", notice2)
 	}
 }

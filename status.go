@@ -131,6 +131,10 @@ func (b *statusBar) update(ctx sdk.Context, role, progress, model string) {
 }
 
 func (b *statusBar) line(width int, now time.Time) string {
+	return b.renderLine(width, now, nil)
+}
+
+func (b *statusBar) renderLine(width int, now time.Time, styleSavings func(string) string) string {
 	role, action, extras := b.role, b.progress, b.last
 	if a := b.active; a != nil {
 		live := a.live(now)
@@ -144,8 +148,11 @@ func (b *statusBar) line(width int, now time.Time) string {
 	fits := func() bool {
 		return width <= 0 || tui.VisibleWidth(statusLine(0, role, action, speed, savings)) <= width
 	}
-	if !fits() {
-		savings = strings.TrimSuffix(strings.Replace(savings, "省≈", "≈", 1), " tok")
+	if !fits() && savings != "" {
+		savings = b.savings.compactLabel()
+	}
+	if !fits() && savings != "" {
+		savings = b.savings.tinyLabel()
 	}
 	if !fits() {
 		if b.active != nil {
@@ -154,9 +161,13 @@ func (b *statusBar) line(width int, now time.Time) string {
 			action, _, _ = strings.Cut(action, " ")
 		}
 	}
+	styledSavings := savings
+	if styledSavings != "" && styleSavings != nil {
+		styledSavings = styleSavings(styledSavings)
+	}
 	if !fits() {
 		var compact []string
-		for _, field := range []string{role, action, speed, savings} {
+		for _, field := range []string{role, action, speed, styledSavings} {
 			next := append(compact, field)
 			if field != "" && tui.VisibleWidth(strings.Join(next, " ")) <= width {
 				compact = next
@@ -164,13 +175,20 @@ func (b *statusBar) line(width int, now time.Time) string {
 		}
 		return strings.Join(compact, " ")
 	}
-	parts := []string{role, action, speed, savings}
+	parts := []string{role, action, speed, styledSavings}
 	parts = append(parts, extras...)
 	return statusLine(width, parts...)
 }
 
 func (b *statusBar) paintLocked(ctx sdk.Context, width int, now time.Time) {
-	line := b.line(width, now)
+	var styleSavings func(string) string
+	if ctx.Mode() == "tui" {
+		theme := ctx.UITheme()
+		if _, err := theme.GetFgAnsi("success"); err == nil {
+			styleSavings = func(s string) string { return theme.Fg("success", s) }
+		}
+	}
+	line := b.renderLine(width, now, styleSavings)
 	if line != b.rendered {
 		b.rendered = line
 		ctx.SetStatus("devflow", line)

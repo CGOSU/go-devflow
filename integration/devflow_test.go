@@ -432,12 +432,13 @@ func TestFirstPassPreviewAndObsRecall(t *testing.T) {
 	h := startHost(t, dir, srv.URL, false)
 	h.promptAndWaitRuns("obs1", "读取 big.log 并查找标记", 1)
 
-	if !strings.Contains(previewSeen, "DevFlow 已精简") || archiveID == "" {
-		t.Fatalf("expected first-pass preview with df_ id, got: %s", previewSeen)
+	if !strings.Contains(previewSeen, "DevFlow 已精简") || !strings.Contains(previewSeen, "省≈") || !strings.Contains(previewSeen, "tok (-") || archiveID == "" {
+		t.Fatalf("expected first-pass preview with savings & df_ id, got: %s", previewSeen)
 	}
 	if !strings.Contains(recallSeen, "CRITICAL_MARKER_7788") {
 		t.Fatalf("expected devflow_obs search to find marker, got: %s", recallSeen)
 	}
+	h.sendCommand("obs_st", "/devflow status", "省 Token（首轮预览）：已精简 1 次")
 }
 
 func TestFreshSessionHandoffAndResearchSubagent(t *testing.T) {

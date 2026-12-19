@@ -144,7 +144,11 @@ func (c *controller) panelSnapshot(ctx sdk.Context) (*controlPanel, policy.Confi
 	if recovery {
 		p.current = "职责恢复门已激活：请选择一个角色确认职责。"
 	}
-	p.add(actionsTab, panelItem{label: "运行状态与统计", meta: effective.Mode(), hint: "查看角色、工作流与首轮预览节省详情", detail: p.info})
+	statusMeta := effective.Mode()
+	if badge := c.savings.label(); badge != "" {
+		statusMeta = badge
+	}
+	p.add(actionsTab, panelItem{label: "运行状态与统计", meta: statusMeta, hint: "查看角色、工作流与省 Token 统计详情", detail: p.info})
 
 	// Roles tab
 	for _, r := range roles.All {

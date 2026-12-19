@@ -60,28 +60,68 @@ func excerpt(s string, hit int) string {
 	return out
 }
 
+func formatBytes(n int) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func formatTokens(n int) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1e6)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1e3)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
 func PreviewText(s, id, name string) string {
 	head, tail := boundary(s, 1536), boundary(s, len(s)-1536)
-	hint := fmt.Sprintf(`devflow_obs({action:"recall",id:%q,offset:0}) 或 devflow_obs({action:"search",id:%q,query:"关键词"})`, id, id)
-	parts := []string{fmt.Sprintf("[DevFlow 已精简 %s，原文 %d 字节，归档 %s]\n%s", name, len(s), id, hint), s[:head], "…"}
+	hint := fmt.Sprintf(`回查：devflow_obs({action:"search",id:%q,query:"关键词"}) | devflow_obs({action:"recall",id:%q,offset:0})`, id, id)
+	bodyParts := []string{s[:head], "…"}
 	var exit string
 	for line := range strings.SplitSeq(s[head:tail], "\n") {
 		if pos := exitStatus.FindStringIndex(line); pos != nil {
 			exit = excerpt(line, pos[0])
 		}
-		if len(parts) < 8 {
+		if len(bodyParts) < 7 {
 			if pos := failure.FindStringIndex(line); pos != nil {
-				parts = append(parts, excerpt(line, pos[0]))
+				bodyParts = append(bodyParts, excerpt(line, pos[0]))
 			}
 		}
 	}
-	if exit != "" && !slices.Contains(parts, exit) {
-		parts = append(parts, exit)
+	if exit != "" && !slices.Contains(bodyParts, exit) {
+		bodyParts = append(bodyParts, exit)
 	}
-	if len(parts) > 3 {
-		parts = append(parts, "…")
+	if len(bodyParts) > 2 {
+		bodyParts = append(bodyParts, "…")
 	}
-	return strings.Join(append(parts, s[tail:]), "\n")
+	body := strings.Join(append(bodyParts, s[tail:]), "\n")
+
+	makeHeader := func(shownBytes int) string {
+		origTok := (len(s) + 3) / 4
+		shownTok := (shownBytes + 3) / 4
+		savedTok := max(0, origTok-shownTok)
+		pct := 0
+		if origTok > 0 {
+			pct = (savedTok*100 + origTok/2) / origTok
+		}
+		return fmt.Sprintf(
+			"[DevFlow 已精简 %s · 省≈%s tok (-%d%%) · %s → %s · 归档 %s]\n%s",
+			name, formatTokens(savedTok), pct, formatBytes(len(s)), formatBytes(shownBytes), id, hint,
+		)
+	}
+	// Two passes so the header's shown-size & saved-token figures reflect the actual preview length.
+	header := makeHeader(len(body) + len(hint) + 96)
+	header = makeHeader(len(header) + 1 + len(body))
+	return header + "\n" + body
 }
 
 type Item struct {
