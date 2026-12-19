@@ -1,3 +1,4 @@
+// Package sol provides first-pass ObservationPack previewing and in-memory recall.
 package sol
 
 import (
@@ -9,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -21,16 +21,21 @@ const (
 	ArchiveLimit     = 4 << 20
 	pageSize         = 4096
 	Direct           = "devflow_obs"
-	List             = "devflow_obs_list"
-	Search           = "devflow_obs_search"
-	Recall           = "devflow_obs_recall"
 )
 
-var failure = regexp.MustCompile(`(?i)\b(fail(ed|ures?)?|fatal|panic)\b|(errors?|exception)\b|失败|出错|错误|异常`)
-var exitStatus = regexp.MustCompile(`(?i)\bexit(ed)?([ _-]| with )?(code|status)\b|退出(码|状态)`)
+var (
+	failure    = regexp.MustCompile(`(?i)\b(fail(ed|ures?)?|fatal|panic)\b|(errors?|exception)\b|失败|出错|错误|异常`)
+	exitStatus = regexp.MustCompile(`(?i)\bexit(ed)?([ _-]| with )?(code|status)\b|退出(码|状态)`)
+)
 
 func boundary(s string, n int) int {
-	for n < len(s) && !utf8.RuneStart(s[n]) {
+	if n <= 0 {
+		return 0
+	}
+	if n >= len(s) {
+		return len(s)
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
 	}
 	return n
@@ -55,12 +60,9 @@ func excerpt(s string, hit int) string {
 	return out
 }
 
-func preview(s, id, name string, direct bool) string {
+func PreviewText(s, id, name string) string {
 	head, tail := boundary(s, 1536), boundary(s, len(s)-1536)
-	hint := fmt.Sprintf(`tools.devflow_obs_recall({id:%q,offset:0}) 或 tools.devflow_obs_search({id:%q,query:"关键词"})`, id, id)
-	if direct {
-		hint = fmt.Sprintf(`devflow_obs({action:"recall",id:%q,offset:0}) 或 devflow_obs({action:"search",id:%q,query:"关键词"})`, id, id)
-	}
+	hint := fmt.Sprintf(`devflow_obs({action:"recall",id:%q,offset:0}) 或 devflow_obs({action:"search",id:%q,query:"关键词"})`, id, id)
 	parts := []string{fmt.Sprintf("[DevFlow 已精简 %s，原文 %d 字节，归档 %s]\n%s", name, len(s), id, hint), s[:head], "…"}
 	var exit string
 	for line := range strings.SplitSeq(s[head:tail], "\n") {
@@ -89,107 +91,106 @@ type Item struct {
 	text  string
 }
 
-// Archive belongs to one role's single Prompt. No disk spill or eviction:
-// when full, return the original result rather than publishing a dead link.
-type Archive struct {
-	Direct    bool // Fixed when the dispatch starts; never re-render historical hints.
-	Architect bool
-	mu        sync.Mutex
-	items     []Item
-	bytes     int
-	count     int
-	pending   map[string]pendingBatch
+type PreviewUsage struct {
+	Original int
+	Shown    int
 }
 
-func (a *Archive) EligibleSize(n int) bool {
+// Archive stores first-pass archived tool outputs for the active session.
+// When capacity is full, new outputs are returned unabridged rather than
+// publishing a dead link or silently evicting live references.
+type Archive struct {
+	mu    sync.Mutex
+	items []Item
+	bytes int
+}
+
+func EligibleSize(n int, architect bool) bool {
 	threshold := PreviewThreshold
-	if a.Architect {
+	if architect {
 		threshold = PreviewLimit
 	}
 	return n > threshold && n <= ArchiveLimit
 }
 
-func (a *Archive) newItem(name, s string) (Item, bool) {
-	if !a.EligibleSize(len(s)) || !utf8.ValidString(s) {
-		return Item{}, false
-	}
-	var nonce [12]byte
-	rand.Read(nonce[:])
-	id := fmt.Sprintf("df_%x", nonce)
-	return Item{id, name, len(s), s}, true
+func (a *Archive) Reset() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.items = nil
+	a.bytes = 0
 }
 
-// A script owns one batch. Parallel callbacks may query the live archive
-// but cannot see this batch's reads until the parent result is confirmed.
-type Batch struct {
-	Queried atomic.Bool
-	mu      sync.Mutex
-	items   []Item
-	bytes   int
-}
-
-func (a *Archive) Capture(b *Batch, name, s string) {
-	item, ok := a.newItem(name, s)
-	if !ok {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if len(b.items) >= maxItems || b.bytes+len(s) > maxArchiveBytes {
-		return
-	}
-	b.items = append(b.items, item)
-	b.bytes += len(s)
-}
-
-type Query struct {
-	ID     string          `json:"id"`
-	Offset json.RawMessage `json:"offset"`
-	Query  string          `json:"query"`
-}
-
-func (a *Archive) Lookup(name string, raw json.RawMessage) (any, error) {
-	var q Query
-	if a == nil || json.Unmarshal(raw, &q) != nil || strings.TrimSpace(string(raw)) == "null" {
-		return nil, errors.New("无效归档查询")
+func (a *Archive) Store(tool, text string, architect bool) (preview string, item Item, usage PreviewUsage, ok bool) {
+	if !EligibleSize(len(text), architect) || !utf8.ValidString(text) {
+		return "", Item{}, PreviewUsage{}, false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	var start int
-	if q.Offset != nil && (string(q.Offset) == "null" || json.Unmarshal(q.Offset, &start) != nil || start < 0) {
-		return nil, errors.New("无效偏移")
+	if len(a.items) >= maxItems || a.bytes+len(text) > maxArchiveBytes {
+		return "", Item{}, PreviewUsage{}, false
 	}
-	if name == List {
-		if start > len(a.items) {
+	var nonce [12]byte
+	_, _ = rand.Read(nonce[:])
+	id := fmt.Sprintf("df_%x", nonce)
+	shown := PreviewText(text, id, tool)
+	if len(shown) >= len(text) {
+		return "", Item{}, PreviewUsage{}, false
+	}
+	item = Item{ID: id, Tool: tool, Bytes: len(text), text: text}
+	a.items = append(a.items, item)
+	a.bytes += len(text)
+	return shown, item, PreviewUsage{Original: len(text), Shown: len(shown)}, true
+}
+
+type Query struct {
+	Action string `json:"action"`
+	ID     string `json:"id"`
+	Offset int    `json:"offset"`
+	Query  string `json:"query"`
+}
+
+func (a *Archive) Lookup(q Query) (any, error) {
+	if a == nil {
+		return nil, errors.New("归档不可用")
+	}
+	if q.Offset < 0 {
+		return nil, errors.New("offset 不能为负数")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch q.Action {
+	case "list":
+		if q.Offset > len(a.items) {
 			return nil, errors.New("列表偏移越界")
 		}
-		end := min(start+20, len(a.items))
-		out := make([]Item, 0, end-start)
-		for i := start; i < end; i++ {
+		end := min(q.Offset+20, len(a.items))
+		out := make([]Item, 0, end-q.Offset)
+		for i := q.Offset; i < end; i++ {
 			out = append(out, a.items[len(a.items)-1-i])
 		}
 		return map[string]any{"items": out, "nextOffset": end, "eof": end == len(a.items)}, nil
-	}
-	for _, item := range a.items {
-		if item.ID != q.ID {
-			continue
-		}
-		s := item.text
-		if start > len(s) || boundary(s, start) != start {
-			return nil, errors.New("需要有效的 UTF-8 字节偏移")
-		}
-		switch name {
-		case Recall:
-			end := boundary(s, min(start+pageSize, len(s)))
-			return map[string]any{"text": s[start:end], "offset": start, "nextOffset": end, "eof": end == len(s)}, nil
-		case Search:
+	case "recall", "search":
+		for _, item := range a.items {
+			if item.ID != q.ID {
+				continue
+			}
+			s := item.text
+			if q.Offset > len(s) || boundary(s, q.Offset) != q.Offset {
+				return nil, errors.New("需要有效的 UTF-8 字节偏移")
+			}
+			if q.Action == "recall" {
+				end := boundary(s, min(q.Offset+pageSize, len(s)))
+				return map[string]any{"text": s[q.Offset:end], "offset": q.Offset, "nextOffset": end, "eof": end == len(s)}, nil
+			}
 			if q.Query == "" || len(q.Query) > 256 || strings.ContainsAny(q.Query, "\r\n") {
 				return nil, errors.New("query 须为 1 至 256 字节单行文本")
 			}
-			return search(s, q.Query, start), nil
+			return search(s, q.Query, q.Offset), nil
 		}
+		return nil, errors.New("当前会话没有该归档，请定向补查")
+	default:
+		return nil, errors.New("action 须为 list、search 或 recall")
 	}
-	return nil, errors.New("当前派发没有该归档，请定向补查")
 }
 
 func search(s, needle string, start int) map[string]any {

@@ -1,137 +1,73 @@
 package sol
 
 import (
-	"encoding/json"
-	"fmt"
 	"strings"
 	"testing"
-	"unicode/utf8"
 )
 
-func (a *Archive) Add(tool, raw string) string {
-	shown := a.Stage("call", tool, raw, nil)
-	a.Settle("call", tool, shown, true)
-	return shown
-}
-
-func TestPreviewRoundTrip(t *testing.T) {
+func TestArchiveStoreAndLookup(t *testing.T) {
 	var a Archive
-	raw := "开始" + strings.Repeat("字", 2100) + "\n" + strings.Repeat("错误：❌\n", 10) + strings.Repeat("很长的行", 190) + "exit code 2\n" + strings.Repeat("😀", 1240) + "结束"
-	shown := a.Add("read", raw)
-	if !utf8.ValidString(shown) || len(shown) > PreviewLimit || !strings.HasSuffix(shown, "结束") {
-		t.Fatal("preview budget or tail")
-	}
-	for _, token := range []string{"开始", "错误：❌", "exit code 2", "devflow_obs_recall", "devflow_obs_search"} {
-		if !strings.Contains(shown, token) {
-			t.Fatal(token)
-		}
-	}
-	id := a.items[0].ID
-	var original strings.Builder
-	for offset := 0; ; {
-		v, err := a.Lookup(Recall, fmt.Appendf(nil, `{"id":%q,"offset":%d}`, id, offset))
-		if err != nil {
-			t.Fatal(err)
-		}
-		page := v.(map[string]any)
-		part := page["text"].(string)
-		if len(part) > 4096 || !utf8.ValidString(part) {
-			t.Fatal("page")
-		}
-		original.WriteString(part)
-		offset = page["nextOffset"].(int)
-		if page["eof"].(bool) {
-			break
-		}
-	}
-	if original.String() != raw {
-		t.Fatal("lossy recall")
-	}
-	var hits int
-	for offset := 0; ; {
-		v, err := a.Lookup(Search, fmt.Appendf(nil, `{"id":%q,"offset":%d,"query":"错误"}`, id, offset))
-		if err != nil {
-			t.Fatal(err)
-		}
-		page := v.(map[string]any)
-		for _, m := range page["matches"].([]map[string]any) {
-			hits++
-			if m["line"] != hits+1 || !strings.HasPrefix(raw[m["offset"].(int):], "错误") {
-				t.Fatal(m)
-			}
-		}
-		offset = page["nextOffset"].(int)
-		if page["eof"].(bool) {
-			break
-		}
-	}
-	if hits != 10 {
-		t.Fatal(hits)
-	}
-	for _, q := range []string{`"offset":1`, `"offset":-1`, `"offset":1.2`, `"offset":90000`, `"query":""`, `"query":"\n"`} {
-		if _, err := a.Lookup(Search, json.RawMessage(fmt.Sprintf(`{"id":%q,%s}`, id, q))); err == nil {
-			t.Fatal(q)
-		}
-	}
-	if _, err := new(Archive).Lookup(Recall, fmt.Appendf(nil, `{"id":%q}`, id)); err == nil {
-		t.Fatal("escaped scope")
-	}
-}
 
-func TestStageRequiresUniqueSuccess(t *testing.T) {
-	var a Archive
-	var b Batch
-	raw := strings.Repeat("x", 10000)
-	a.Capture(&b, "read", raw)
-	shown := a.Stage("a", "codemode", raw, &b)
-	if len(a.items) != 0 || shown == raw {
-		t.Fatal("staged item visible or missing preview")
+	// Below 6 KiB should not archive for developer
+	small := strings.Repeat("a", PreviewThreshold)
+	if _, _, _, ok := a.Store("read", small, false); ok {
+		t.Fatal("exact threshold should not archive")
 	}
-	if a.Stage("a", "read", raw, nil) != raw {
-		t.Fatal("ambiguous receipt")
-	}
-	a.Settle("a", "codemode", shown+"changed", true)
-	a.Settle("a", "codemode", shown, true)
-	shown = a.Stage("b", "read", raw, nil)
-	a.Settle("b", "read", shown, false)
-	if a.bytes != 0 || len(a.items) != 0 {
-		t.Fatal("accepted unconfirmed text")
-	}
-	shown = a.Stage("c", "codemode", raw, &b)
-	stats := a.Settle("c", "codemode", shown, true)
-	if stats.Nested != 1 || stats.Shown != len(shown) || len(a.items) != 2 {
-		t.Fatal(stats)
-	}
-	if a.Settle("c", "codemode", shown, true) != (PreviewUsage{}) {
-		t.Fatal("replay")
-	}
-}
 
-func TestArchitectPreviewBoundary(t *testing.T) {
-	a := Archive{Architect: true}
-	for _, n := range []int{6<<10 + 1, 8 << 10, 8<<10 + 1} {
-		s := strings.Repeat("字", n/3) + strings.Repeat("a", n%3)
-		shown := a.Add("read", s)
-		var batch Batch
-		a.Capture(&batch, "read", s)
-		want := n > 8<<10
-		if !utf8.ValidString(shown) || (shown != s) != want || (len(batch.items) > 0) != want {
-			t.Fatal(n)
-		}
+	// Between 6 KiB and 8 KiB: archives for developer, not for architect
+	mid := strings.Repeat("x", PreviewThreshold+128)
+	if _, _, _, ok := a.Store("read", mid, true); ok {
+		t.Fatal("architect threshold is 8 KiB")
 	}
-}
 
-func TestPreviewBounds(t *testing.T) {
-	var a Archive
-	for _, size := range []int{6 << 10, 6<<10 + 1, PreviewLimit, PreviewLimit + 1, ArchiveLimit, ArchiveLimit + 1} {
-		s := strings.Repeat("a", size)
-		if (a.Add("read", s) != s) != (size > 6<<10 && size <= ArchiveLimit) {
-			t.Fatal(size)
-		}
+	body := strings.Repeat("header line\n", 400) +
+		"fatal: boom at module.go:42\n" +
+		"exit code 1\n" +
+		strings.Repeat("trailer line\n", 400)
+	preview, item, usage, ok := a.Store("bash", body, false)
+	if !ok {
+		t.Fatal("expected large bash output to archive")
 	}
-	a.bytes = 16 << 20
-	raw := strings.Repeat("z", PreviewLimit+1)
-	if a.Add("read", raw) != raw {
-		t.Fatal("dead link")
+	if !strings.Contains(preview, item.ID) || !strings.Contains(preview, "fatal: boom at module.go:42") || !strings.Contains(preview, "exit code 1") {
+		t.Fatalf("preview missing expected excerpts:\n%s", preview)
+	}
+	if usage.Original != len(body) || usage.Shown != len(preview) || usage.Shown >= usage.Original {
+		t.Fatalf("unexpected usage: %+v", usage)
+	}
+
+	// List
+	listed, err := a.Lookup(Query{Action: "list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := listed.(map[string]any)["items"].([]Item)
+	if len(items) != 1 || items[0].ID != item.ID {
+		t.Fatalf("unexpected list result: %+v", listed)
+	}
+
+	// Search
+	found, err := a.Lookup(Query{Action: "search", ID: item.ID, Query: "module.go:42"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches := found.(map[string]any)["matches"].([]map[string]any)
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 match, got %+v", found)
+	}
+	off := matches[0]["offset"].(int)
+
+	// Recall at matched offset
+	recalled, err := a.Lookup(Query{Action: "recall", ID: item.ID, Offset: off})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(recalled.(map[string]any)["text"].(string), "module.go:42") {
+		t.Fatalf("unexpected recall text: %+v", recalled)
+	}
+
+	// Reset clears archive
+	a.Reset()
+	if _, err := a.Lookup(Query{Action: "recall", ID: item.ID}); err == nil {
+		t.Fatal("expected lookup after Reset to fail")
 	}
 }

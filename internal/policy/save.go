@@ -8,8 +8,7 @@ import (
 	"syscall"
 )
 
-// SaveRoles commits only model and thinking edits. Serialize cooperating
-// writers and check the configuration again after the interactive selection.
+// SaveRoles commits role model/thinking and workflowMode edits atomically.
 func SaveRoles(dir, fingerprint string, draft Config) error {
 	folder, err := os.Open(dir)
 	if err != nil {
@@ -32,6 +31,10 @@ func SaveRoles(dir, fingerprint string, draft Config) error {
 	}
 	if current.Fingerprint() != fingerprint {
 		return errors.New("项目配置已变化，请重新打开角色页")
+	}
+	current.Version = SchemaV2
+	if draft.WorkflowMode != "" {
+		current.WorkflowMode = draft.Mode()
 	}
 	for r, profile := range current.Roles {
 		next, ok := draft.Roles[r]

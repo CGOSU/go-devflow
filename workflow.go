@@ -1,0 +1,447 @@
+package devflow
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"devflow/internal/guard"
+	"devflow/internal/policy"
+	"devflow/internal/roles"
+	"devflow/internal/trace"
+	"devflow/internal/workflow"
+	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+)
+
+func (c *controller) taskWorkflowTool() sdk.ToolDefinition {
+	return sdk.ToolDefinition{
+		Name:          policy.ToolTaskWorkflow,
+		Label:         "任务工作流",
+		ExecutionMode: "sequential",
+		Description:   "管理单一扁平任务工作流：plan（仅架构师）、replan（仅架构师）、request-replan、complete、block、status、resume、retry、cancel。",
+		Parameters: sdk.Schema{
+			"type": "object",
+			"properties": map[string]any{
+				"action": sdk.Schema{
+					"type": "string",
+					"enum": []string{"plan", "replan", "request-replan", "complete", "block", "status", "resume", "retry", "cancel"},
+				},
+				"summary":        sdk.Schema{"type": "string", "description": "工作流目标摘要（plan/replan）或重规划方向（request-replan）"},
+				"constraints":    sdk.Schema{"type": "array", "items": sdk.Schema{"type": "string"}, "description": "工作流全局约束"},
+				"orchestration":  sdk.Schema{"type": "string", "enum": []string{"auto", "required"}, "description": "auto 模式下少于 3 项默认跳过编排，传 required 强制创建工作流"},
+				"reviewRequired": sdk.Schema{"type": "boolean", "description": "规划后暂停等待用户审阅"},
+				"retainTaskIds":  sdk.Schema{"type": "array", "items": sdk.Schema{"type": "string"}, "description": "replan 时保留的 pending 任务 ID"},
+				"tasks": sdk.Schema{
+					"type": "array",
+					"items": sdk.Schema{
+						"type": "object",
+						"properties": map[string]any{
+							"id":                 sdk.Schema{"type": "string"},
+							"role":               sdk.Schema{"type": "string", "enum": []string{string(roles.Developer), string(roles.Docs)}},
+							"task":               sdk.Schema{"type": "string"},
+							"files":              sdk.Schema{"type": "array", "items": sdk.Schema{"type": "string"}},
+							"acceptanceCriteria": sdk.Schema{"type": "array", "items": sdk.Schema{"type": "string"}},
+							"dependsOn":          sdk.Schema{"type": "array", "items": sdk.Schema{"type": "string"}},
+						},
+						"required": []string{"role", "task"},
+					},
+				},
+				"taskId":            sdk.Schema{"type": "string", "description": "任务 ID（complete/block/retry）"},
+				"completionSummary": sdk.Schema{"type": "string", "description": "完成摘要（complete）"},
+				"verification":      sdk.Schema{"type": "array", "items": sdk.Schema{"type": "string"}, "description": "实际执行的验证命令与结果（complete）"},
+				"reason":            sdk.Schema{"type": "string", "description": "阻塞原因（block）或重规划方向"},
+				"outcomeUnknown":    sdk.Schema{"type": "boolean", "description": "阻塞时副作用是否未知（block）"},
+			},
+			"required": []string{"action"},
+		},
+		Execute: c.executeWorkflowTool,
+	}
+}
+
+type workflowToolArgs struct {
+	Action            string               `json:"action"`
+	Summary           string               `json:"summary"`
+	Constraints       []string             `json:"constraints"`
+	Orchestration     string               `json:"orchestration"`
+	ReviewRequired    bool                 `json:"reviewRequired"`
+	RetainTaskIDs     []string             `json:"retainTaskIds"`
+	Tasks             []workflow.StepInput `json:"tasks"`
+	TaskID            string               `json:"taskId"`
+	CompletionSummary string               `json:"completionSummary"`
+	Verification      []string             `json:"verification"`
+	Reason            string               `json:"reason"`
+	OutcomeUnknown    bool                 `json:"outcomeUnknown"`
+}
+
+func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (any, error) {
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var args workflowToolArgs
+	if err := json.Unmarshal(b, &args); err != nil {
+		return nil, err
+	}
+	_, hasConstraints := raw["constraints"]
+
+	if args.Action != "status" {
+		trusted, err := ctx.IsProjectTrusted()
+		if err != nil || !trusted {
+			return nil, errors.New("task_workflow 修改操作仅允许在受信任项目中执行")
+		}
+	}
+
+	c.mu.Lock()
+	role := c.activeRole
+	wf := c.wf.Clone()
+	c.mu.Unlock()
+
+	switch args.Action {
+	case "status":
+		text := c.statusSummary(ctx)
+		key := guard.Digest(text)
+		if hint, stop := c.loops.ObserveStatusPoll(key); hint != "" {
+			text += "\n\n" + hint
+			if stop {
+				ctx.Abort()
+			}
+		}
+		return text, nil
+
+	case "plan":
+		if role != roles.Architect {
+			return nil, errors.New("只有 architect 可以创建工作流，请先调用 switch_role(role=\"architect\")")
+		}
+		if wf != nil && wf.Active() {
+			return nil, errors.New("当前已有未结束的工作流，请先完成、重规划或取消")
+		}
+		cfg, err := c.effectiveConfig(ctx.Cwd())
+		if err != nil {
+			return nil, err
+		}
+		orchestrate, err := workflow.ShouldOrchestrate(cfg.Mode(), len(args.Tasks), args.Orchestration)
+		if err != nil {
+			return nil, err
+		}
+		if !orchestrate {
+			return fmt.Sprintf("当前工作流策略为 auto，仅包含 %d 项任务且未设 orchestration=\"required\"，已跳过队列编排；请直接切换到对应角色顺序完成。", len(args.Tasks)), nil
+		}
+		sid, _ := ctx.GetSessionID()
+		next, err := workflow.NewPlan(sid, args.Summary, args.Constraints, args.Tasks, args.ReviewRequired)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.persistWorkflow(ctx, next); err != nil {
+			return nil, err
+		}
+		c.recordTrace(trace.Event{Event: "workflow.planned", Role: string(role), Status: next.Status})
+		if next.Status == workflow.StatusPaused {
+			ctx.Notify("DevFlow · 架构规划已保存，等待用户审阅。确认后执行 /devflow resume。", "info")
+			return "已保存架构规划（等待用户审阅后执行 /devflow resume）。\n" + next.Display(), nil
+		}
+		return "已保存架构规划，本轮结束后将自动切换角色并派发首个任务。\n" + next.Display(), nil
+
+	case "request-replan":
+		if wf == nil || !wf.Active() {
+			return nil, errors.New("当前没有未结束的工作流")
+		}
+		dir := args.Summary
+		if strings.TrimSpace(dir) == "" {
+			dir = args.Reason
+		}
+		if err := wf.RequestReplan(dir); err != nil {
+			return nil, err
+		}
+		if err := c.persistWorkflow(ctx, wf); err != nil {
+			return nil, err
+		}
+		return "已记录重规划请求。\n" + wf.Display(), nil
+
+	case "replan":
+		if role != roles.Architect {
+			return nil, errors.New("只有 architect 可以应用重规划")
+		}
+		if wf == nil {
+			return nil, errors.New("当前没有活动工作流")
+		}
+		if err := wf.ApplyReplan(args.Summary, args.Constraints, hasConstraints, args.RetainTaskIDs, args.Tasks, args.ReviewRequired); err != nil {
+			return nil, err
+		}
+		if err := c.persistWorkflow(ctx, wf); err != nil {
+			return nil, err
+		}
+		c.recordTrace(trace.Event{Event: "workflow.replanned", Role: string(role), Status: wf.Status})
+		return "已应用重规划。\n" + wf.Display(), nil
+
+	case "complete":
+		if wf == nil {
+			return nil, errors.New("当前没有活动工作流")
+		}
+		cur := wf.CurrentTask()
+		if cur == nil {
+			return nil, errors.New("当前没有执行中的任务")
+		}
+		if role != cur.Role {
+			return nil, fmt.Errorf("当前任务 %s 属于 %s，而当前角色为 %s；请确认职责后再提交", cur.ID, cur.Role, role)
+		}
+		allDone, err := wf.CompleteCurrent(args.TaskID, args.CompletionSummary, args.Verification)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.persistWorkflow(ctx, wf); err != nil {
+			return nil, err
+		}
+		c.loops.Reset()
+		c.recordTrace(trace.Event{Event: "workflow.task_completed", Role: string(role), TaskID: cur.ID, Status: wf.Status})
+		if allDone {
+			return "工作流全部任务已完成！\n" + wf.Display(), nil
+		}
+		if wf.Status == workflow.StatusReplanning {
+			return "当前任务已完成，本轮结束后将切换架构师处理待定重规划。\n" + wf.Display(), nil
+		}
+		return "当前任务已完成，本轮结束后将自动派发下一就绪任务。\n" + wf.Display(), nil
+
+	case "block":
+		if wf == nil {
+			return nil, errors.New("当前没有活动工作流")
+		}
+		cur := wf.CurrentTask()
+		if cur == nil {
+			return nil, errors.New("当前没有执行中的任务")
+		}
+		if role != cur.Role {
+			return nil, fmt.Errorf("当前任务 %s 属于 %s，不能以 %s 身份提交 block", cur.ID, cur.Role, role)
+		}
+		if err := wf.BlockCurrent(args.TaskID, args.Reason, args.OutcomeUnknown); err != nil {
+			return nil, err
+		}
+		if err := c.persistWorkflow(ctx, wf); err != nil {
+			return nil, err
+		}
+		c.recordTrace(trace.Event{Event: "workflow.task_blocked", Role: string(role), TaskID: cur.ID, Status: wf.PauseReason})
+		return "任务已暂停阻塞。\n" + wf.Display(), nil
+
+	case "resume":
+		if wf == nil {
+			return nil, errors.New("当前没有活动工作流")
+		}
+		if err := wf.Resume(); err != nil {
+			return nil, err
+		}
+		if err := c.persistWorkflow(ctx, wf); err != nil {
+			return nil, err
+		}
+		return "工作流已恢复，本轮结束后将派发下一任务。\n" + wf.Display(), nil
+
+	case "retry":
+		if wf == nil {
+			return nil, errors.New("当前没有活动工作流")
+		}
+		// Never allow model-only confirmation of unknown outcomes; user must run /devflow retry --confirm-unknown.
+		if err := wf.Retry(args.TaskID, false); err != nil {
+			return nil, err
+		}
+		if err := c.persistWorkflow(ctx, wf); err != nil {
+			return nil, err
+		}
+		return "任务已重新排队，本轮结束后将派发。\n" + wf.Display(), nil
+
+	case "cancel":
+		if wf == nil {
+			return nil, errors.New("当前没有活动工作流")
+		}
+		if err := wf.Cancel(); err != nil {
+			return nil, err
+		}
+		if err := c.persistWorkflow(ctx, wf); err != nil {
+			return nil, err
+		}
+		return "工作流已取消。", nil
+
+	default:
+		return nil, fmt.Errorf("未知 action %q", args.Action)
+	}
+}
+
+func (c *controller) onAgentSettled(ctx sdk.Context, ev map[string]any) (any, error) {
+	c.mu.Lock()
+	c.agentActive = false
+	stopped := c.userStopRequested
+	recovery := c.roleRecoveryPending
+	lastStop := c.lastAssistantStop
+	wf := c.wf.Clone()
+	replanSent := c.replanDispatched
+	c.mu.Unlock()
+
+	if wf == nil || !wf.Active() {
+		return nil, nil
+	}
+
+	// Safety Gate 3: if the run ended abnormally (error/aborted) while a task was executing,
+	// mark it outcomeUnknown instead of silently re-dispatching.
+	aborted, _ := ev["aborted"].(bool)
+	if wf.CurrentTaskID != "" && (aborted || lastStop == "error" || lastStop == "aborted") {
+		if wf.MarkCurrentUnknown("本轮执行异常中断或失败，请先核对已产生的副作用后再决定重试") {
+			_ = c.persistWorkflow(ctx, wf)
+			ctx.Notify("DevFlow · 当前任务执行异常中断，已标记为结果未知。核对后执行 /devflow retry --confirm-unknown。", "warning")
+		}
+		return nil, nil
+	}
+
+	if stopped || recovery {
+		return nil, nil
+	}
+
+	// Auto-dispatch pending replan to architect
+	if wf.Status == workflow.StatusReplanning && !replanSent {
+		c.dispatchReplan(ctx)
+		return nil, nil
+	}
+
+	// Auto-dispatch next ready task in the flat queue
+	if wf.Status == workflow.StatusRunning && wf.CurrentTaskID == "" {
+		c.dispatchNextTask(ctx)
+	}
+	return nil, nil
+}
+
+func (c *controller) dispatchNextTask(ctx sdk.Context) {
+	c.mu.Lock()
+	wf := c.wf.Clone()
+	c.mu.Unlock()
+	if wf == nil || wf.Status != workflow.StatusRunning || wf.CurrentTaskID != "" {
+		return
+	}
+	task, ok := wf.StartNext()
+	if !ok {
+		return
+	}
+	if _, err := c.switchRole(ctx, task.Role, task.Task); err != nil {
+		_ = wf.BlockCurrent(task.ID, "切换角色失败："+err.Error(), false)
+		_ = c.persistWorkflow(ctx, wf)
+		ctx.Notify("DevFlow · 无法切换到角色 "+string(task.Role)+"："+err.Error(), "error")
+		return
+	}
+	if err := c.persistWorkflow(ctx, wf); err != nil {
+		ctx.Notify("DevFlow · 保存任务启动状态失败："+err.Error(), "error")
+		return
+	}
+	prompt := formatTaskDispatchPrompt(wf, task)
+	trigger := true
+	if err := ctx.SendMessage("devflow.task", prompt, false, sdk.SendMessageOptions{TriggerTurn: &trigger}); err != nil {
+		wf.MarkCurrentUnknown("派发任务消息失败：" + err.Error())
+		_ = c.persistWorkflow(ctx, wf)
+		ctx.Notify("DevFlow · 派发任务失败："+err.Error(), "error")
+	}
+}
+
+func (c *controller) dispatchReplan(ctx sdk.Context) {
+	c.mu.Lock()
+	wf := c.wf.Clone()
+	c.mu.Unlock()
+	if wf == nil || wf.Status != workflow.StatusReplanning {
+		return
+	}
+	if _, err := c.switchRole(ctx, roles.Architect, wf.PendingRevision); err != nil {
+		ctx.Notify("DevFlow · 切换架构师进行重规划失败："+err.Error(), "error")
+		return
+	}
+	c.mu.Lock()
+	c.replanDispatched = true
+	c.mu.Unlock()
+	prompt := fmt.Sprintf("[DevFlow 工作流重规划]\n请根据以下新方向修订未完成任务，完成后调用 task_workflow(action=\"replan\", ...) 提交。\n\n待处理方向：%s\n\n当前工作流：\n%s", wf.PendingRevision, wf.Display())
+	trigger := true
+	if err := ctx.SendMessage("devflow.replan", prompt, false, sdk.SendMessageOptions{TriggerTurn: &trigger}); err != nil {
+		c.mu.Lock()
+		c.replanDispatched = false
+		c.mu.Unlock()
+		ctx.Notify("DevFlow · 派发重规划失败："+err.Error(), "error")
+	}
+}
+
+func formatTaskDispatchPrompt(wf *workflow.State, task *workflow.Task) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[DevFlow 任务派发 · %s · 角色 %s]\n", task.ID, task.Role.Label())
+	fmt.Fprintf(&b, "工作流目标：%s\n", wf.Summary)
+	if len(wf.Constraints) > 0 {
+		b.WriteString("全局约束：\n")
+		for _, c := range wf.Constraints {
+			b.WriteString("- " + c + "\n")
+		}
+	}
+	fmt.Fprintf(&b, "\n当前任务：%s\n", task.Task)
+	if len(task.Files) > 0 {
+		fmt.Fprintf(&b, "参考文件：%s\n", strings.Join(task.Files, ", "))
+	}
+	if len(task.Acceptance) > 0 {
+		b.WriteString("验收标准：\n")
+		for _, a := range task.Acceptance {
+			b.WriteString("- " + a + "\n")
+		}
+	}
+	b.WriteString("\n完成后请调用 task_workflow(action=\"complete\", taskId=\"" + task.ID + "\", completionSummary=..., verification=[...])；若遇阻塞请调用 task_workflow(action=\"block\", taskId=\"" + task.ID + "\", reason=...)。")
+	return b.String()
+}
+
+func (c *controller) resumeCommand(ctx sdk.Context) error {
+	c.mu.Lock()
+	stopped := c.userStopRequested
+	wf := c.wf.Clone()
+	c.mu.Unlock()
+	if wf != nil && wf.HasUnknownOutcome() {
+		return errors.New("存在结果未知的任务，请先核对副作用再执行 /devflow retry --confirm-unknown")
+	}
+	if stopped {
+		c.setUserStop(ctx, false, "command-resume")
+	}
+	if wf == nil {
+		ctx.Notify("DevFlow · 已解除停止保护。", "info")
+		return nil
+	}
+	if wf.Status == workflow.StatusPaused {
+		if err := wf.Resume(); err != nil {
+			return err
+		}
+		if err := c.persistWorkflow(ctx, wf); err != nil {
+			return err
+		}
+	}
+	c.dispatchNextTask(ctx)
+	return nil
+}
+
+func (c *controller) retryCommand(ctx sdk.Context, taskID string, confirmUnknown bool) error {
+	c.mu.Lock()
+	wf := c.wf.Clone()
+	c.mu.Unlock()
+	if wf == nil {
+		return errors.New("当前没有活动工作流")
+	}
+	if err := wf.Retry(taskID, confirmUnknown); err != nil {
+		return err
+	}
+	c.setUserStop(ctx, false, "command-retry")
+	if err := c.persistWorkflow(ctx, wf); err != nil {
+		return err
+	}
+	c.dispatchNextTask(ctx)
+	return nil
+}
+
+func (c *controller) cancelCommand(ctx sdk.Context) error {
+	c.mu.Lock()
+	wf := c.wf.Clone()
+	c.mu.Unlock()
+	if wf == nil {
+		return errors.New("当前没有活动工作流")
+	}
+	if err := wf.Cancel(); err != nil {
+		return err
+	}
+	if err := c.persistWorkflow(ctx, wf); err != nil {
+		return err
+	}
+	ctx.Notify("DevFlow · 工作流已取消。", "info")
+	return nil
+}

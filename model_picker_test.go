@@ -8,7 +8,6 @@ import (
 
 	"devflow/internal/policy"
 	"devflow/internal/roles"
-	"devflow/internal/trace"
 	"github.com/MichaelKinsy/PiG/extensions/sdk/tui"
 )
 
@@ -78,7 +77,10 @@ func TestPickerCancelAndSession(t *testing.T) {
 }
 
 func TestPanelModelShortcut(t *testing.T) {
-	p := panelFixture(t, "paused")
+	p := &controlPanel{height: func() int { return 24 }, project: "demo", phase: "空闲"}
+	for _, r := range roles.All {
+		p.add(rolesTab, panelItem{role: r, label: r.Label(), meta: "跟随宿主", value: "auto", hint: "m 配置"})
+	}
 	p.tab = rolesTab
 	p.selected[rolesTab] = 1
 	if !strings.Contains(strings.Join(p.Render(76), ""), "m 配置") {
@@ -96,41 +98,23 @@ func TestPanelModelShortcut(t *testing.T) {
 	}
 }
 
-func TestScopedDraftAndSelectiveSessionReset(t *testing.T) {
+func TestScopedDraftIsolation(t *testing.T) {
+	dir := t.TempDir()
 	base := policy.Defaults()
-	key := scope{cwd: "project", parent: "session", config: base.Fingerprint(), provider: "p", model: "base"}
 	draft := base
 	draft.Roles = maps.Clone(base.Roles)
 	profile := draft.Roles[roles.Docs]
 	profile.Thinking = "high"
 	draft.Roles[roles.Docs] = profile
-	c := controller{draft: &roleDraft{key.parent, key.cwd, key.config, draft}}
-	if c.effectiveConfig(key, base).Roles[roles.Docs].Thinking != "high" {
-		t.Fatal("missing draft")
+	c := controller{draft: &roleDraft{cwd: dir, fingerprint: base.Fingerprint(), config: draft}}
+	got, err := c.effectiveConfig(dir)
+	if err != nil || got.Roles[roles.Docs].Thinking != "high" {
+		t.Fatalf("missing draft: err=%v got=%+v", err, got)
 	}
-	other := key
-	other.parent = "other"
-	if c.effectiveConfig(other, base).Fingerprint() != base.Fingerprint() {
-		t.Fatal("leaked draft")
-	}
-	flow, err := roles.Restore(trace.New("", "test"), roles.Snapshot{Shared: []string{"shared"}, Slots: map[roles.Role]roles.Reference{roles.Docs: {Key: "s1", Cursor: 1}, roles.Developer: {Key: "s2", Cursor: 1}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer flow.Close()
-	w := work{key: key, config: base, flow: flow}
-	w.updateProfiles(draft, key.config)
-	if len(flow.Snapshot().Slots) != 2 {
-		t.Fatal("thinking change cleared history")
-	}
-	next := draft
-	next.Roles = maps.Clone(draft.Roles)
-	profile.Model = "p/other"
-	next.Roles[roles.Docs] = profile
-	w.updateProfiles(next, next.Fingerprint())
-	snap := flow.Snapshot()
-	if len(snap.Slots) != 1 || snap.Slots[roles.Developer].Cursor != 1 || len(snap.Shared) != 1 || w.record.Scope != w.key.signature() {
-		t.Fatal(snap)
+	otherDir := t.TempDir()
+	other, err := c.effectiveConfig(otherDir)
+	if err != nil || other.Fingerprint() != base.Fingerprint() {
+		t.Fatalf("leaked draft to other project: err=%v got=%+v", err, other)
 	}
 }
 

@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"devflow/internal/policy"
-	"devflow/internal/queue"
 	"devflow/internal/roles"
-	"devflow/internal/state"
+	"devflow/internal/workflow"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
@@ -28,29 +28,24 @@ const (
 	rolesTab
 	projectTab
 	skillsTab
-	resumeTab
 	tabCount
 )
 
-// Build controls from the same snapshot used by dispatch. Only read state here.
 func (c *controller) panelSnapshot(ctx sdk.Context) (*controlPanel, policy.Config, error) {
-	p := &controlPanel{theme: ctx.UITheme(), height: ctx.Height, project: filepath.Base(ctx.Cwd()), phase: queue.Phase("").Label()}
-	p.empty[tasksTab] = "还没有任务。去操作页规划或派发任务。"
+	p := &controlPanel{
+		theme:   ctx.UITheme(),
+		height:  ctx.Height,
+		project: filepath.Base(ctx.Cwd()),
+		phase:   "空闲",
+	}
+	p.empty[tasksTab] = "暂无活动工作流任务。复杂任务可由架构师调用 task_workflow(action=\"plan\") 创建。"
 	p.empty[rolesTab] = "角色配置不可用"
+
 	trusted, err := ctx.IsProjectTrusted()
 	if err != nil {
 		return nil, policy.Config{}, err
 	}
-	var cfg policy.Config
-	var recent []state.RecentWorkflow
-	if c.work != nil {
-		p.setPlan(c.work.record.Plan)
-		p.phase = c.work.phaseLabel()
-		p.info = c.work.summary()
-		if p.goal != "" {
-			p.info += "\n目标  " + p.goal
-		}
-	}
+	cfg := policy.Defaults()
 	if !trusted {
 		p.warning = "请先在 PiG 信任当前项目"
 	} else {
@@ -59,303 +54,271 @@ func (c *controller) panelSnapshot(ctx sdk.Context) (*controlPanel, policy.Confi
 			p.warning = "配置异常 · " + err.Error()
 		}
 	}
-	if p.warning == "" {
-		if c.work == nil {
-			if _, err := os.Lstat(filepath.Join(ctx.Cwd(), policy.Filename)); errors.Is(err, os.ErrNotExist) {
-				p.add(actionsTab, panelItem{label: "初始化项目", hint: "创建配置，开启写入和进度保存", action: "init", confirm: "在当前项目创建配置并开放开发与文档写入？Shell 和提交仍需逐次确认。"})
+
+	c.mu.Lock()
+	role := c.activeRole
+	wf := c.wf.Clone()
+	stopped := c.userStopRequested
+	recovery := c.roleRecoveryPending
+	hasHandoff := c.handoffPkg != nil
+	c.mu.Unlock()
+
+	p.info = c.statusSummary(ctx)
+	if wf != nil {
+		p.phase = wf.PhaseLabel()
+		p.completed, p.total = wf.Progress()
+		p.goal = wf.Summary
+		for _, t := range wf.Tasks {
+			if t.Status == workflow.TaskSuperseded {
+				continue
 			}
-			if cfg.Persist {
-				recent, err = state.RecentFor(ctx.Cwd())
-				if err != nil {
-					p.add(resumeTab, panelItem{label: "检查点读取失败", detail: err.Error()})
-				}
+			mark := "·"
+			switch t.Status {
+			case workflow.TaskCompleted:
+				mark = "✓"
+			case workflow.TaskInProgress:
+				mark = "→"
+			case workflow.TaskBlocked:
+				mark = "!"
 			}
+			detail := fmt.Sprintf("%s · %s\n状态：%s\n任务：%s", t.ID, t.Role.Label(), t.Status, t.Task)
+			if len(t.Acceptance) > 0 {
+				detail += "\n验收：\n- " + strings.Join(t.Acceptance, "\n- ")
+			}
+			if t.Summary != "" {
+				detail += "\n成果：" + t.Summary
+			}
+			if len(t.Verification) > 0 {
+				detail += "\n验证：" + strings.Join(t.Verification, "；")
+			}
+			if t.BlockReason != "" {
+				detail += "\n阻塞：" + t.BlockReason
+			}
+			p.add(tasksTab, panelItem{
+				label:  fmt.Sprintf("%s %s · %s", mark, t.ID, t.Task),
+				meta:   t.Role.Label(),
+				hint:   t.Status,
+				detail: detail,
+			})
 		}
-		var key scope
-		var active []string
-		if c.work != nil {
-			key, _, active, err = hostScope(ctx)
-			if err != nil || !c.matches(key) || key.config != cfg.Fingerprint() {
-				p.warning = "项目或宿主设置已变化。请恢复原设置或结束工作流。"
-			}
-			if c.work.broken {
-				p.warning = "检查点异常，请重新打开项目并核对进度。"
-			}
-		} else {
-			key = scope{cwd: ctx.Cwd(), config: cfg.Fingerprint(), provider: ctx.ModelProvider(), model: ctx.Model()}
-			key.parent, err = ctx.GetSessionID()
-			if err != nil {
-				return nil, cfg, err
-			}
-			active, err = ctx.GetActiveTools()
-			if err != nil {
-				return nil, cfg, err
-			}
-		}
-		if p.warning == "" {
-			effective := c.effectiveConfig(key, cfg)
-			if c.work != nil {
-				effective = c.work.config
-			}
-			if key.model == "" {
-				p.pending = true
-				p.current = "请先在 PiG 选择模型，再派发任务。"
-			} else {
-				p.actions(c.work)
-			}
-			p.setRoles(effective, active, key.provider, key.model)
-			p.resources(ctx.Cwd(), inventory(ctx), key.model != "")
-			for i, item := range p.tabs[rolesTab] {
-				before, after := cfg.Roles[item.role], effective.Roles[item.role]
-				if before.Model != after.Model || before.Thinking != after.Thinking {
-					p.tabs[rolesTab][i].staged = true
-					p.tabs[rolesTab][i].detail += "\n保存范围  仅当前会话，尚未写入项目"
-					p.staged = true
-				}
-			}
-			if p.staged {
-				p.roleMessage = "* 仅当前会话生效"
-			}
-			if cfg.Model != "" {
-				p.roleMessage = "项目统一使用 " + cfg.Model
-			}
-		}
+	} else if role.Valid() {
+		p.phase = role.Label()
 	}
+
 	if p.warning != "" {
-		p.info = p.warning + "\n" + p.info
-		p.empty[rolesTab] = "暂时无法读取有效的角色设置"
+		return p, cfg, nil
 	}
-	if c.work != nil {
-		notice := "结束当前工作流？关闭后无法再恢复这个检查点。"
-		hint := "关闭后无法恢复此工作流"
-		if c.work.broken {
-			notice = "检查点异常。确认释放本次内存会话并保留上次磁盘记录？"
-			hint = "释放会话，保留上次磁盘记录"
+
+	effective, err := c.effectiveConfig(ctx.Cwd())
+	if err != nil {
+		effective = cfg
+	}
+	info, _ := ctx.GetModelInfo()
+	hostProvider, hostModel := "", ""
+	if info != nil {
+		hostProvider, hostModel = info.Provider, info.ID
+	}
+	hostThinking, _ := ctx.GetThinkingLevel()
+
+	// Actions tab
+	if hasHandoff {
+		p.add(actionsTab, panelItem{label: "切换新会话（/devflow fresh）", meta: "交接已就绪", hint: "预览确认后将交接摘要带入新主会话", action: "fresh"})
+	}
+	if stopped {
+		p.add(actionsTab, panelItem{label: "解除停止并继续", meta: "恢复执行", hint: "解除用户停止保护", action: "resume"})
+	}
+	if wf != nil && wf.Active() {
+		if wf.Status == workflow.StatusPaused {
+			if wf.HasUnknownOutcome() {
+				p.add(actionsTab, panelItem{label: "确认核对后重试未知任务", meta: "需核对副作用", hint: "确认外部副作用无误后再重试", action: "retry", body: "--confirm-unknown", confirm: "确认已核对未知任务的副作用并重新排队？"})
+			} else {
+				p.add(actionsTab, panelItem{label: "恢复工作流", meta: wf.PhaseLabel(), hint: "继续执行后续任务", action: "resume"})
+			}
 		}
-		p.add(actionsTab, panelItem{label: "结束工作流", hint: hint, action: "reset", confirm: notice})
+		p.add(actionsTab, panelItem{label: "停止自动执行", meta: "仅允许只读", hint: "激活停止保护", action: "stop"})
+		p.add(actionsTab, panelItem{label: "取消当前工作流", meta: "结束队列", hint: "取消队列，不回滚已修改文件", action: "cancel", confirm: "确认取消当前工作流？"})
 	}
-	p.add(actionsTab, panelItem{label: "运行详情", hint: "查看 SoL 节省量、会话与日志位置", detail: p.diagnostics()})
-	p.setRecent(recent, c.work != nil, cfg.Persist)
-	if p.warning != "" && c.work == nil {
-		p.empty[resumeTab] = "暂时无法读取检查点"
+	if _, err := os.Lstat(filepath.Join(ctx.Cwd(), policy.Filename)); errors.Is(err, os.ErrNotExist) {
+		p.add(actionsTab, panelItem{label: "初始化 .devflow.json", meta: "可选", hint: "创建版本 2 配置文件（日常使用无需先初始化）", action: "init"})
 	}
+	if recovery {
+		p.current = "职责恢复门已激活：请选择一个角色确认职责。"
+	}
+	p.add(actionsTab, panelItem{label: "运行状态与统计", meta: effective.Mode(), hint: "查看角色、工作流与首轮预览节省详情", detail: p.info})
+
+	// Roles tab
+	for _, r := range roles.All {
+		prof := effective.Resolve(r, hostProvider, hostModel, hostThinking)
+		raw := effective.Roles[r]
+		saved := cfg.Roles[r]
+		staged := raw.Model != saved.Model || raw.Thinking != saved.Thinking
+		if staged {
+			p.staged = true
+		}
+		meta := prof.Model
+		if meta == "" {
+			meta = "跟随宿主"
+		}
+		val := prof.Thinking
+		if val == "" {
+			val = "跟随宿主"
+		}
+		label := r.Label()
+		if r == role {
+			label += " ●"
+		}
+		p.add(rolesTab, panelItem{
+			role:   r,
+			label:  label,
+			meta:   meta,
+			value:  val,
+			staged: staged,
+			hint:   "Enter 切换到此角色 · m 配置模型与推理",
+			detail: fmt.Sprintf("%s（%s）\n模型：%s\n推理：%s\n\n%s", r.Label(), r, meta, val, r.Instruction()),
+			action: "role",
+			body:   string(r),
+		})
+	}
+	if p.staged {
+		p.roleMessage = "* 仅当前会话生效，按 s 保存到 .devflow.json"
+	} else if cfg.Model != "" {
+		p.roleMessage = "项目统一模型：" + cfg.Model
+	}
+
+	p.resources(ctx.Cwd(), inventory(ctx), hostModel != "")
 	return p, cfg, nil
 }
 
+func (p *controlPanel) add(tab int, item panelItem) {
+	p.tabs[tab] = append(p.tabs[tab], item)
+}
+
 func (c *controller) openPanel(ctx sdk.Context) (string, string, error) {
-	tab, index, message := actionsTab, -1, ""
+	var tab int
+	var selected [tabCount]int
 	for {
 		p, cfg, err := c.panelSnapshot(ctx)
 		if err != nil {
 			return "", "", err
 		}
 		p.tab = tab
-		if index >= 0 {
-			p.selected[tab] = max(0, min(index, len(p.tabs[tab])-1))
+		for i := range tabCount {
+			if len(p.tabs[i]) > 0 {
+				p.selected[i] = min(selected[i], len(p.tabs[i])-1)
+			}
 		}
-		if message != "" {
-			p.roleMessage = message
-		}
-		message = ""
-
-		width := sdk.OverlayPercent(90)
-		if ctx.Width() > 105 {
-			width = sdk.OverlayCells(94)
-		}
-		options := sdk.RemoteOverlayOptions{Title: "DevFlow", Overlay: true, OverlayOptions: &sdk.OverlayOptions{Width: width, Anchor: "center"}}
-		choice, err := ctx.Custom(p, options)
-		if err != nil || choice == nil {
+		raw, err := ctx.Custom(p, nil)
+		if err != nil {
 			return "", "", err
 		}
-		if choice == "m" || choice == "s" {
-			tab, index = p.tab, p.selected[p.tab]
-			if tab != rolesTab || index >= len(p.tabs[rolesTab]) || p.locked || (choice == "s" && !p.staged) {
-				return "", "", errors.New("角色选择无效")
-			}
-			message, err = c.editRole(ctx, p, options, cfg, p.tabs[rolesTab][index].role, choice == "s")
-			if err != nil {
-				return "", "", err
+		tab, selected = p.tab, p.selected
+		choice, _ := raw.(string)
+		if choice == "" {
+			return "", "", nil
+		}
+		if choice == "m" {
+			item := p.tabs[rolesTab][p.selected[rolesTab]]
+			if err := c.configureRole(ctx, p, cfg, item.role); err != nil {
+				ctx.Notify("DevFlow · "+err.Error(), "error")
 			}
 			continue
 		}
-		item, ok := p.command(choice)
+		if choice == "s" {
+			if err := c.saveDraft(ctx, cfg); err != nil {
+				ctx.Notify("DevFlow · "+err.Error(), "error")
+			}
+			continue
+		}
+		a, b, ok := strings.Cut(choice, "/")
 		if !ok {
-			return "", "", errors.New("面板选择无效")
+			return "", "", nil
 		}
-		tab, index = p.tab, p.selected[p.tab]
-		if item.confirm != "" {
-			yes, e := ctx.Confirm(item.label, item.confirm)
-			if e != nil {
-				return "", "", e
-			}
-			if yes != true {
-				continue
-			}
+		ti, err1 := strconv.Atoi(a)
+		ii, err2 := strconv.Atoi(b)
+		if err1 != nil || err2 != nil || ti < 0 || ti >= tabCount || ii < 0 || ii >= len(p.tabs[ti]) {
+			return "", "", nil
 		}
+		item := p.tabs[ti][ii]
+		body := item.body
 		if item.prompt != "" {
-			input, ok, e := ctx.Input(item.prompt, "")
-			if e != nil {
-				return "", "", e
-			}
-			if !ok {
+			val, ok, err := ctx.Input(item.prompt, "")
+			text, _ := val.(string)
+			if err != nil || !ok || strings.TrimSpace(text) == "" {
 				continue
 			}
-			value, _ := input.(string)
-			item.body = strings.TrimSpace(value)
-			if item.body == "" {
+			body = strings.TrimSpace(text)
+		}
+		if item.confirm != "" {
+			ok, err := ctx.Confirm("DevFlow 确认", item.confirm)
+			if err != nil || ok != true {
 				continue
 			}
 		}
-		return item.action, item.body, nil
+		return item.action, body, nil
 	}
 }
 
-func (p *controlPanel) command(choice any) (panelItem, bool) {
-	index := p.selected[p.tab]
-	if index >= len(p.tabs[p.tab]) || choice != fmt.Sprintf("%d/%d", p.tab, index) {
-		return panelItem{}, false
+func (c *controller) configureRole(ctx sdk.Context, p *controlPanel, cfg policy.Config, r roles.Role) error {
+	models, err := availableModels(ctx, cfg.Model)
+	if err != nil {
+		return err
 	}
-	item := p.tabs[p.tab][index]
-	return item, item.action != ""
+	effective, err := c.effectiveConfig(ctx.Cwd())
+	if err != nil {
+		return err
+	}
+	host := c.statusModelLabel(ctx)
+	picker, err := newPicker(p, r.Label(), models, effective.Roles[r], host, cfg.Model)
+	if err != nil {
+		return err
+	}
+	raw, err := ctx.Custom(picker, nil)
+	if err != nil || raw == nil {
+		return err
+	}
+	mode, _ := raw.(string)
+	if mode != "session" && mode != "save" {
+		return nil
+	}
+	chosenLevel := ""
+	if picker.levelIndex >= 0 && picker.levelIndex < len(picker.levels) {
+		chosenLevel = picker.levels[picker.levelIndex]
+	}
+	choice := policy.Profile{Model: picker.chosen.id, Thinking: chosenLevel}
+	if err := validateChoice(models, choice, host); err != nil {
+		return err
+	}
+	next := effective
+	next.Roles = make(map[roles.Role]policy.Profile, len(effective.Roles))
+	for k, v := range effective.Roles {
+		next.Roles[k] = v
+	}
+	next.Roles[r] = choice
+
+	c.mu.Lock()
+	c.draft = &roleDraft{cwd: ctx.Cwd(), fingerprint: cfg.Fingerprint(), config: next}
+	c.mu.Unlock()
+
+	if mode == "save" {
+		return c.saveDraft(ctx, cfg)
+	}
+	ctx.Notify(fmt.Sprintf("已暂存 %s 模型设置（仅当前会话生效，按 s 保存到项目）", r.Label()), "info")
+	return nil
 }
 
-func (p *controlPanel) add(tab int, item panelItem) { p.tabs[tab] = append(p.tabs[tab], item) }
-
-func (p *controlPanel) actions(w *work) {
-	if w != nil && w.broken {
-		p.current = "检查点异常，请重新打开项目并核对持久状态"
-		return
+func (c *controller) saveDraft(ctx sdk.Context, cfg policy.Config) error {
+	c.mu.Lock()
+	draft := c.draft
+	c.mu.Unlock()
+	if draft == nil {
+		return errors.New("没有待保存的暂存修改")
 	}
-	var plan queue.Plan
-	if w != nil {
-		plan = w.record.Plan
+	if err := policy.SaveRoles(ctx.Cwd(), draft.fingerprint, draft.config); err != nil {
+		return err
 	}
-	if plan.Current() == nil {
-		p.add(actionsTab, panelItem{label: "规划任务", hint: "先查看计划，再决定是否执行", action: "plan", prompt: "输入本次工作流的目标"})
-		p.add(actionsTab, panelItem{label: "直接派发", hint: "自动选角，提交任务后立即执行", action: "auto", prompt: "输入一项任务"})
-	} else {
-		switch plan.Phase {
-		case queue.Ready, queue.Paused:
-			p.add(actionsTab, panelItem{label: "执行下一步", hint: "只执行当前步骤", action: "next"})
-			p.add(actionsTab, panelItem{label: "执行剩余任务", hint: "连续执行，遇到阻塞时停止", action: "run"})
-		case queue.Blocked:
-			p.add(actionsTab, panelItem{label: "重试阻塞步骤", hint: "重试后继续执行剩余任务", action: "continue", confirm: "已核对这一步产生的改动，确认重试并继续队列？"})
-		case queue.Unknown:
-			p.add(actionsTab, panelItem{label: "核对后重试", hint: "结果未知，先确认之前的操作是否生效", action: "retry", body: "--confirm-unknown", confirm: "上次操作可能已生效。已核对工作树和外部系统，确认清除该角色的会话、重试并继续队列？"})
-			return
-		}
-		p.add(actionsTab, panelItem{label: "重新规划", hint: "保留已完成步骤，调整剩余任务", action: "replan", prompt: "输入新的目标或限制"})
-	}
-	p.add(actionsTab, panelItem{label: "追加公共信息", hint: "各角色下次执行时接收", action: "share", prompt: "输入需要共享的事实或约束"})
-}
-
-var roleLabels = map[roles.Role]string{roles.Architect: "架构师", roles.Developer: "开发测试", roles.Docs: "文档提交"}
-
-func (p *controlPanel) setRoles(cfg policy.Config, active []string, provider, model string) {
-	for _, r := range []roles.Role{roles.Architect, roles.Developer, roles.Docs} {
-		profile := cfg.Resolve(r, active, provider, model, "跟随宿主")
-		if profile.Model == provider+"/" {
-			profile.Model = "未选择模型"
-		}
-		source := "按角色配置"
-		if cfg.Model != "" {
-			source = "项目固定"
-		} else if cfg.Roles[r].Model == "" {
-			source = "跟随宿主"
-		}
-		gitEnabled, verify := gitAccess(cfg, active, r, profile)
-		if gitEnabled {
-			profile.Tools = append(profile.Tools, "flow_git")
-		}
-		if verify && r == roles.Docs {
-			profile.Tools = append(profile.Tools, "flow_commit_verified")
-		}
-		tools := strings.Join(profile.Tools, " · ")
-		if tools == "" {
-			tools = "无工具"
-		}
-		info := fmt.Sprintf("%s  %s\n%s\n\n生效模型  %s\n模型来源  %s\n推理策略  %s\n可用工具  %s", roleLabels[r], r, r.Instruction(), profile.Model, source, thinkingLabel(cfg.Roles[r].Thinking), tools)
-		if cfg.Model != "" {
-			mapped := cfg.Roles[r].Model
-			if mapped == "" {
-				mapped = "跟随宿主"
-			}
-			info += "\n保留的角色模型  " + mapped
-		}
-		if r == roles.Docs && strings.Contains(tools, "bash") {
-			scope := "指定文档"
-			if verify {
-				scope += "或当前工作流验收并核对的已跟踪文件"
-			}
-			info += "\n逐批确认后可提交" + scope + "。禁用通用命令。"
-		}
-		item := panelItem{role: r, label: roleLabels[r], value: profile.Model, meta: profile.Thinking, detail: info, hint: source}
-		if !p.pending {
-			item.action = string(r)
-			item.prompt = "输入任务并派发给" + roleLabels[r]
-		}
-		p.add(rolesTab, item)
-	}
-}
-
-func (p *controlPanel) setPlan(plan queue.Plan) {
-	p.phase = plan.Phase.Label()
-	p.goal = plan.Goal
-	p.completed, p.total = plan.Index, len(plan.Tasks)
-	p.pending = plan.Current() != nil
-	p.locked = plan.Phase == queue.Unknown
-	if p.total == 0 {
-		return
-	}
-	if p.pending {
-		p.current = fmt.Sprintf("第 %d 步  %s", plan.Index+1, plan.Current().Task)
-	} else {
-		p.current = plan.Goal
-	}
-	p.selected[tasksTab] = min(plan.Index, p.total-1)
-	for i, t := range plan.Tasks {
-		status := "未开始"
-		switch {
-		case plan.Phase == queue.Review:
-			status = p.phase
-		case i < plan.Index:
-			status = queue.Done.Label()
-		case i == plan.Index:
-			status = p.phase
-		}
-		label := fmt.Sprintf("%02d  %s", i+1, roleLabels[t.Role])
-		detail := fmt.Sprintf("第 %d 步  %s  ·  %s\n%s\n\n尝试次数  %d", i+1, roleLabels[t.Role], status, t.Task, t.Attempt)
-		for _, field := range [][2]string{{"验收条件", t.Check}, {"要求回执", strings.Join(t.Require, ", ")}, {"执行回执", strings.Join(t.Evidence, ", ")}, {"结果摘要", t.Summary}} {
-			if field[1] != "" {
-				detail += "\n" + field[0] + "  " + field[1]
-			}
-		}
-		if i == plan.Index && plan.Phase == queue.Ready {
-			status = "下一步"
-		}
-		p.add(tasksTab, panelItem{role: t.Role, label: label, value: t.Task, meta: status, detail: detail, hint: t.Check})
-	}
-}
-
-func (p *controlPanel) setRecent(rows []state.RecentWorkflow, busy, persist bool) {
-	p.empty[resumeTab] = "当前项目没有可恢复的工作流"
-	if !persist {
-		p.empty[resumeTab] = "项目未开启进度保存"
-	}
-	if busy {
-		p.empty[resumeTab] = "已有活动工作流。请在新会话里恢复其他记录。"
-		return
-	}
-	for _, r := range rows {
-		title := r.Title
-		if title == "" {
-			title = "未命名工作流"
-		}
-		phase := r.Phase.Label()
-		if r.Total > 0 {
-			phase += fmt.Sprintf(" %d/%d", r.Completed, r.Total)
-		}
-		detail := fmt.Sprintf("%s\n%s\n\n更新时间  %s\n恢复编号  %s", phase, title, r.Updated.Format("2006-01-02 15:04"), r.ID)
-		p.add(resumeTab, panelItem{label: r.Updated.Format("01-02 15:04"), value: title, meta: phase, detail: detail, hint: r.ID, action: "resume", body: r.ID})
-	}
+	c.mu.Lock()
+	c.draft = nil
+	c.mu.Unlock()
+	ctx.Notify("已保存角色配置到 .devflow.json", "info")
+	return nil
 }

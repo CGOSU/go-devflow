@@ -1,0 +1,549 @@
+// The integration suite runs against a real PiG 0.9.0 binary when PIG_BIN is set.
+// No external model, credentials, or user PiG configuration are used.
+package integration
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type mockReq struct {
+	Messages []struct {
+		Role       string `json:"role"`
+		Content    any    `json:"content"`
+		ToolCallID string `json:"tool_call_id"`
+	} `json:"messages"`
+}
+
+type sseReply struct {
+	Text      string
+	ToolCalls []struct {
+		ID   string
+		Name string
+		Args string
+	}
+}
+
+func startMockLLM(t *testing.T, handler func(step int, req mockReq) sseReply) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	step := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req mockReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		mu.Lock()
+		step++
+		n := step
+		mu.Unlock()
+
+		reply := handler(n, req)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if len(reply.ToolCalls) > 0 {
+			var tcs []map[string]any
+			for i, tc := range reply.ToolCalls {
+				tcs = append(tcs, map[string]any{
+					"index": i,
+					"id":    tc.ID,
+					"type":  "function",
+					"function": map[string]any{
+						"name":      tc.Name,
+						"arguments": tc.Args,
+					},
+				})
+			}
+			chunk, _ := json.Marshal(map[string]any{
+				"id": "mock", "object": "chat.completion.chunk", "model": "local",
+				"choices": []map[string]any{{"index": 0, "delta": map[string]any{"role": "assistant", "tool_calls": tcs}, "finish_reason": nil}},
+			})
+			fmt.Fprintf(w, "data: %s\n\n", chunk)
+			fmt.Fprint(w, `data: {"id":"mock","object":"chat.completion.chunk","model":"local","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		text := reply.Text
+		if text == "" {
+			text = "ok"
+		}
+		chunk, _ := json.Marshal(map[string]any{
+			"id": "mock", "object": "chat.completion.chunk", "model": "local",
+			"choices": []map[string]any{{"index": 0, "delta": map[string]any{"role": "assistant", "content": text}, "finish_reason": nil}},
+		})
+		fmt.Fprintf(w, "data: %s\n\n", chunk)
+		fmt.Fprint(w, `data: {"id":"mock","object":"chat.completion.chunk","model":"local","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":40,"completion_tokens":8,"total_tokens":48}}`+"\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func tc(id, name, args string) sseReply {
+	return sseReply{
+		ToolCalls: []struct{ ID, Name, Args string }{{ID: id, Name: name, Args: args}},
+	}
+}
+
+type pigHost struct {
+	t         *testing.T
+	in        *json.Encoder
+	lines     *bufio.Scanner
+	closeHost func()
+}
+
+func mustCacheDir(t *testing.T) string {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func startHost(t *testing.T, dir, url string, persistSession bool) *pigHost {
+	t.Helper()
+	bin := os.Getenv("PIG_BIN")
+	if bin == "" {
+		t.Skip("set PIG_BIN to run the PiG integration test")
+	}
+	extension, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent := filepath.Join(dir, "agent")
+	if err := os.MkdirAll(agent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	models := fmt.Sprintf(`{"providers":{"devflowmock":{"baseUrl":"%s/v1","api":"openai-completions","apiKey":"mock-only","models":[{"id":"local","name":"local","contextWindow":32768,"maxTokens":2048}]}}}`, url)
+	if err := os.WriteFile(filepath.Join(agent, "models.json"), []byte(models), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	t.Cleanup(cancel)
+
+	args := []string{
+		"--offline", "--agent-dir", agent, "--mode", "rpc",
+		"--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--approve",
+		"-e", extension, "--model", "devflowmock/local",
+	}
+	if !persistSession {
+		args = append(args, "--no-session")
+	}
+	if os.Getenv("DEVFLOW_BUILT") == "1" {
+		args = slices.DeleteFunc(args, func(arg string) bool { return arg == "-e" || arg == extension || arg == "--no-extensions" })
+	}
+	modules, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"HOME=" + dir,
+		"DEVFLOW_STATE_DIR=" + filepath.Join(dir, "state"),
+		"PATH=" + os.Getenv("PATH"),
+		"TMPDIR=" + agent,
+		"GOCACHE=" + filepath.Join(mustCacheDir(t), "go-build"),
+		"GOTOOLCHAIN=local",
+		"GOPROXY=off",
+		"GOMODCACHE=" + strings.TrimSpace(string(modules)),
+		"PIG_OFFLINE=1",
+		"PIG_CODING_AGENT_DIR=" + agent,
+	}
+	if realHome, err := os.UserHomeDir(); err == nil && realHome != "" {
+		miseEnv := func(key, rel string) string {
+			if v := os.Getenv(key); v != "" {
+				return key + "=" + v
+			}
+			return key + "=" + filepath.Join(realHome, rel)
+		}
+		cmd.Env = append(cmd.Env,
+			miseEnv("MISE_DATA_DIR", filepath.Join(".local", "share", "mise")),
+			miseEnv("MISE_CONFIG_DIR", filepath.Join(".config", "mise")),
+			miseEnv("MISE_CACHE_DIR", filepath.Join(".cache", "mise")),
+			miseEnv("MISE_STATE_DIR", filepath.Join(".local", "state", "mise")),
+		)
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	closeHost := sync.OnceFunc(func() {
+		_ = stdin.Close()
+		cancel()
+		_ = cmd.Wait()
+		if t.Failed() {
+			t.Log("stderr:\n" + stderr.String())
+		}
+	})
+	t.Cleanup(closeHost)
+	lines := bufio.NewScanner(stdout)
+	lines.Buffer(nil, 2<<20)
+	return &pigHost{t: t, in: json.NewEncoder(stdin), lines: lines, closeHost: closeHost}
+}
+
+func (h *pigHost) sendCommand(id, cmd, expectNotify string) {
+	h.t.Helper()
+	if err := h.in.Encode(map[string]string{"type": "prompt", "id": id, "message": cmd}); err != nil {
+		h.t.Fatal(err)
+	}
+	notified, responded := expectNotify == "", false
+	for h.lines.Scan() {
+		var e struct {
+			Type, ID, Method string
+			Message          json.RawMessage
+			Success          bool
+		}
+		if err := json.Unmarshal(h.lines.Bytes(), &e); err != nil {
+			h.t.Fatal(err)
+		}
+		var msg string
+		_ = json.Unmarshal(e.Message, &msg)
+		if e.Type == "extension_ui_request" && e.Method == "confirm" {
+			_ = h.in.Encode(map[string]any{"type": "extension_ui_response", "id": e.ID, "confirmed": true})
+			continue
+		}
+		if e.Type == "extension_ui_request" && e.Method == "notify" {
+			if expectNotify != "" && strings.Contains(msg, expectNotify) {
+				notified = true
+			}
+		}
+		if e.Type == "response" && e.ID == id {
+			if !e.Success {
+				h.t.Fatalf("%s failed: %s", id, h.lines.Text())
+			}
+			responded = true
+		}
+		if e.Type == "extension_error" {
+			h.t.Fatalf("%s extension_error: %s", id, h.lines.Text())
+		}
+		if notified && responded {
+			return
+		}
+	}
+	h.t.Fatalf("host exited before command %s completed", id)
+}
+
+func (h *pigHost) promptAndWaitRuns(id, message string, expectedRuns int) {
+	h.t.Helper()
+	if err := h.in.Encode(map[string]string{"type": "prompt", "id": id, "message": message}); err != nil {
+		h.t.Fatal(err)
+	}
+	runs, responded := 0, false
+	for h.lines.Scan() {
+		var e struct {
+			Type, ID, Method string
+			Success          bool
+		}
+		if err := json.Unmarshal(h.lines.Bytes(), &e); err != nil {
+			h.t.Fatal(err)
+		}
+		if e.Type == "extension_ui_request" && e.Method == "confirm" {
+			_ = h.in.Encode(map[string]any{"type": "extension_ui_response", "id": e.ID, "confirmed": true})
+			continue
+		}
+		if e.Type == "extension_error" {
+			h.t.Fatalf("%s extension_error: %s", id, h.lines.Text())
+		}
+		if e.Type == "response" && e.ID == id {
+			if !e.Success {
+				h.t.Fatalf("%s failed: %s", id, h.lines.Text())
+			}
+			responded = true
+		}
+		if e.Type == "agent_end" {
+			runs++
+		}
+		if responded && runs >= expectedRuns {
+			return
+		}
+	}
+	h.t.Fatalf("host exited before %s completed (%d/%d runs)", id, runs, expectedRuns)
+}
+
+func lastToolResultText(req mockReq) string {
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "tool" {
+			return fmt.Sprint(req.Messages[i].Content)
+		}
+	}
+	return ""
+}
+
+func TestSingleSessionRolesAndBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	var results []string
+	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
+		if step > 1 {
+			results = append(results, lastToolResultText(req))
+		}
+		switch step {
+		case 1:
+			return tc("c1", "switch_role", `{"role":"architect"}`)
+		case 2:
+			// Architect attempting write should be blocked
+			return tc("c2", "write", `{"path":"a.go","content":"package a\n"}`)
+		case 3:
+			// Switch to developer-test (no init required!)
+			return tc("c3", "switch_role", `{"role":"developer-test"}`)
+		case 4:
+			return tc("c4", "write", `{"path":"a.go","content":"package a\n"}`)
+		case 5:
+			// Developer git push should be blocked
+			return tc("c5", "bash", `{"command":"git push origin main"}`)
+		case 6:
+			return tc("c6", "switch_role", `{"role":"docs-commit"}`)
+		case 7:
+			// Docs-commit cannot write .go
+			return tc("c7", "write", `{"path":"a.go","content":"package b\n"}`)
+		case 8:
+			// Docs-commit CAN write .gitignore
+			return tc("c8", "write", `{"path":".gitignore","content":"dist/\n"}`)
+		default:
+			return sseReply{Text: "all boundary checks done"}
+		}
+	})
+
+	h := startHost(t, dir, srv.URL, false)
+	h.promptAndWaitRuns("p1", "验证角色边界", 1)
+
+	if len(results) < 8 {
+		t.Fatalf("expected 8 tool results, got %d: %v", len(results), results)
+	}
+	if !strings.Contains(results[1], "devflow-architect") {
+		t.Fatalf("expected architect write block, got: %s", results[1])
+	}
+	if !strings.Contains(results[4], "git push") {
+		t.Fatalf("expected git push block, got: %s", results[4])
+	}
+	if !strings.Contains(results[6], "devflow-docs") {
+		t.Fatalf("expected docs .go write block, got: %s", results[6])
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "a.go")); err != nil || string(b) != "package a\n" {
+		t.Fatalf("developer write failed or overwritten: err=%v content=%q", err, string(b))
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, ".gitignore")); err != nil || string(b) != "dist/\n" {
+		t.Fatalf("docs .gitignore write failed: err=%v content=%q", err, string(b))
+	}
+}
+
+func TestFlatWorkflowAutoDispatchWithTDDFailure(t *testing.T) {
+	dir := t.TempDir()
+	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
+		switch step {
+		case 1:
+			return tc("w1", "switch_role", `{"role":"architect"}`)
+		case 2:
+			return tc("w2", "task_workflow", `{"action":"plan","summary":"实现并文档化","orchestration":"required","tasks":[{"id":"T1","role":"developer-test","task":"写代码并测试","acceptanceCriteria":["通过"]},{"id":"T2","role":"docs-commit","task":"补 README","dependsOn":["T1"],"acceptanceCriteria":["已写"]}]}`)
+		case 3:
+			return sseReply{Text: "规划已提交"}
+		// Run 2: auto-dispatched T1 (developer-test)
+		case 4:
+			// Simulate TDD red-phase failing command
+			return tc("w3", "bash", `{"command":"exit 1"}`)
+		case 5:
+			// Fix code and pass
+			return tc("w4", "write", `{"path":"feature.go","content":"package main\n"}`)
+		case 6:
+			return tc("w5", "bash", `{"command":"echo ok"}`)
+		case 7:
+			return tc("w6", "task_workflow", `{"action":"complete","taskId":"T1","completionSummary":"已实现 feature.go","verification":["echo ok -> 0"]}`)
+		case 8:
+			return sseReply{Text: "T1 完成"}
+		// Run 3: auto-dispatched T2 (docs-commit)
+		case 9:
+			return tc("w7", "write", `{"path":"README.md","content":"# Done\n"}`)
+		case 10:
+			return tc("w8", "task_workflow", `{"action":"complete","taskId":"T2","completionSummary":"已更新 README.md"}`)
+		default:
+			return sseReply{Text: "全部完成"}
+		}
+	})
+
+	h := startHost(t, dir, srv.URL, false)
+	h.promptAndWaitRuns("wf1", "开始规划和实现", 3)
+	h.sendCommand("st1", "/devflow status", "已完成 · 2/2")
+
+	if _, err := os.Stat(filepath.Join(dir, "feature.go")); err != nil {
+		t.Fatalf("expected feature.go to exist: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "README.md")); err != nil {
+		t.Fatalf("expected README.md to exist: %v", err)
+	}
+}
+
+func TestFirstPassPreviewAndObsRecall(t *testing.T) {
+	dir := t.TempDir()
+	big := strings.Repeat("normal log line\n", 300) +
+		"CRITICAL_MARKER_7788: found here\n" +
+		strings.Repeat("tail log line\n", 300)
+	if err := os.WriteFile(filepath.Join(dir, "big.log"), []byte(big), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var previewSeen, recallSeen string
+	var archiveID string
+	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
+		switch step {
+		case 1:
+			return tc("o1", "switch_role", `{"role":"developer-test"}`)
+		case 2:
+			return tc("o2", "read", `{"path":"big.log"}`)
+		case 3:
+			previewSeen = lastToolResultText(req)
+			if idx := strings.Index(previewSeen, "df_"); idx >= 0 && idx+27 <= len(previewSeen) {
+				archiveID = previewSeen[idx : idx+27]
+			}
+			return tc("o3", "devflow_obs", fmt.Sprintf(`{"action":"search","id":%q,"query":"CRITICAL_MARKER_7788"}`, archiveID))
+		case 4:
+			recallSeen = lastToolResultText(req)
+			return sseReply{Text: "preview and search verified"}
+		default:
+			return sseReply{Text: "done"}
+		}
+	})
+
+	h := startHost(t, dir, srv.URL, false)
+	h.promptAndWaitRuns("obs1", "读取 big.log 并查找标记", 1)
+
+	if !strings.Contains(previewSeen, "DevFlow 已精简") || archiveID == "" {
+		t.Fatalf("expected first-pass preview with df_ id, got: %s", previewSeen)
+	}
+	if !strings.Contains(recallSeen, "CRITICAL_MARKER_7788") {
+		t.Fatalf("expected devflow_obs search to find marker, got: %s", recallSeen)
+	}
+}
+
+func TestFreshSessionHandoffAndResearchSubagent(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "clue.txt"), []byte("SUBAGENT_SECRET_CLUE_99\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawSeedInNewSession bool
+	var researchResult string
+	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
+		joined := fmt.Sprint(req.Messages)
+		// Subagent prompt has our read-only research system prompt
+		if strings.Contains(joined, "独立只读代码调研助手") {
+			if strings.Contains(joined, "SUBAGENT_SECRET_CLUE_99") {
+				return sseReply{Text: "在 clue.txt 发现 SUBAGENT_SECRET_CLUE_99"}
+			}
+			return tc("r1", "read", `{"path":"clue.txt"}`)
+		}
+		if strings.Contains(joined, "DevFlow 跨会话交接背景") && strings.Contains(joined, "HANDOFF_GOAL_ALPHA") {
+			sawSeedInNewSession = true
+			return sseReply{Text: "新会话已收到交接背景"}
+		}
+		switch step {
+		case 1:
+			return tc("h1", "switch_role", `{"role":"developer-test"}`)
+		case 2:
+			return tc("h2", "devflow_research", `{"task":"检查 clue.txt 里的值"}`)
+		default:
+			if researchResult == "" && strings.Contains(lastToolResultText(req), "SUBAGENT_SECRET_CLUE_99") {
+				researchResult = lastToolResultText(req)
+				return tc("h3", "session_handoff", `{"goal":"HANDOFF_GOAL_ALPHA","completed":["完成调研"],"decisions":[{"statement":"采用单主会话","status":"confirmed"}],"nextStep":"继续实现"}`)
+			}
+			return sseReply{Text: "已准备好交接包"}
+		}
+	})
+
+	h := startHost(t, dir, srv.URL, true)
+	h.promptAndWaitRuns("hr1", "先调研再准备交接", 1)
+	if !strings.Contains(researchResult, "SUBAGENT_SECRET_CLUE_99") {
+		t.Fatalf("expected research subagent conclusion, got: %s", researchResult)
+	}
+	h.sendCommand("fresh1", "/devflow fresh", "已切换到新会话")
+	h.promptAndWaitRuns("hr2", "确认你看到了交接背景", 1)
+	if !sawSeedInNewSession {
+		t.Fatal("new session did not receive seeded handoff prompt")
+	}
+}
+
+func TestSafetyGatesStopContinueAndEditGuard(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello world\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var editGuardErr, stoppedWriteErr, stoppedReadOK, resumedWriteOK string
+	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
+		last := lastToolResultText(req)
+		switch step {
+		case 1:
+			return tc("g1", "switch_role", `{"role":"developer-test"}`)
+		case 2:
+			return tc("g2", "edit", `{"path":"a.txt","offset":1,"limit":1,"edits":[{"oldText":"hello","newText":"hi"}]}`)
+		case 3:
+			editGuardErr = last
+			return sseReply{Text: "edit 参数已校验"}
+		case 4:
+			return tc("g3", "write", `{"path":"blocked.txt","content":"no"}`)
+		case 5:
+			stoppedWriteErr = last
+			return tc("g4", "read", `{"path":"a.txt"}`)
+		case 6:
+			stoppedReadOK = last
+			return sseReply{Text: "停止态下仅只读"}
+		case 7:
+			return tc("g5", "write", `{"path":"resumed.txt","content":"yes"}`)
+		default:
+			resumedWriteOK = last
+			return sseReply{Text: "恢复后写入完成"}
+		}
+	})
+
+	h := startHost(t, dir, srv.URL, false)
+	h.promptAndWaitRuns("sg1", "切到开发并测试 edit-guard", 1)
+	if !strings.Contains(editGuardErr, "offset/limit") {
+		t.Fatalf("expected edit-guard to reject offset/limit, got: %s", editGuardErr)
+	}
+
+	h.sendCommand("sg_stop", "停止工作", "自动执行已停止")
+	h.promptAndWaitRuns("sg2", "尝试在停止态写入再读取", 1)
+	if !strings.Contains(stoppedWriteErr, "devflow-stop") {
+		t.Fatalf("expected write blocked while stopped, got: %s", stoppedWriteErr)
+	}
+	if !strings.Contains(stoppedReadOK, "hello world") {
+		t.Fatalf("expected read allowed while stopped, got: %s", stoppedReadOK)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "blocked.txt")); !os.IsNotExist(err) {
+		t.Fatal("blocked.txt should not have been created while stopped")
+	}
+
+	h.promptAndWaitRuns("sg3", "继续", 1)
+	if resumedWriteOK == "" {
+		t.Fatal("expected write tool result after continue")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "resumed.txt"))
+	if err != nil || string(data) != "yes" {
+		t.Fatalf("expected resumed.txt='yes', got %q (err=%v)", string(data), err)
+	}
+}

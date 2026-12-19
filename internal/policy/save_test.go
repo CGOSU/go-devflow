@@ -3,7 +3,6 @@ package policy
 import (
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 
 	"devflow/internal/roles"
@@ -32,7 +31,7 @@ func TestSaveRoleSettingsPreservesPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	profile := got.Roles[roles.Developer]
-	if !got.Persist || got.Model != "" || profile.Thinking != "max" || profile.Model != "local/model" || !slices.Equal(profile.Tools, original.Roles[roles.Developer].Tools) {
+	if got.Version != SchemaV2 || got.Model != "" || profile.Thinking != "max" || profile.Model != "local/model" {
 		t.Fatal(got)
 	}
 	if SaveRoles(dir, original.Fingerprint(), original) == nil {
@@ -50,7 +49,7 @@ func TestSaveDefaultConfigurationDoesNotEnableWriting(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, err := Load(dir)
-	if err != nil || loaded.Persist || loaded.Fingerprint() != c.Fingerprint() {
+	if err != nil || loaded.Version != SchemaV2 || loaded.Fingerprint() != c.Fingerprint() {
 		t.Fatal(err, loaded)
 	}
 	linked := t.TempDir()

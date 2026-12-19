@@ -9,16 +9,18 @@ import (
 	"slices"
 	"strings"
 
-	"devflow/internal/policy"
 	"devflow/internal/project"
-	"devflow/internal/roles"
-	"devflow/internal/trace"
 	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
 )
 
 func validKnowledgeOrigin(url string) bool {
-	return slices.Contains([]string{"git@github.com:CGOSU/knowledge.git", "https://github.com/CGOSU/knowledge.git", "https://github.com/CGOSU/knowledge"}, url)
+	return slices.Contains([]string{
+		"git@github.com:CGOSU/knowledge.git",
+		"https://github.com/CGOSU/knowledge.git",
+		"https://github.com/CGOSU/knowledge",
+	}, url)
 }
+
 func knowledgeRoot() string {
 	root := os.Getenv("DEVFLOW_KNOWLEDGE_DIR")
 	if !filepath.IsAbs(root) {
@@ -46,6 +48,7 @@ func knowledgeRoot() string {
 	}
 	return root
 }
+
 func knowledgeStatus() string {
 	if knowledgeRoot() == "" {
 		return "未核实本地来源"
@@ -122,106 +125,15 @@ func memorySearch(cwd, scope, query string) (string, error) {
 	return strings.Join(hits, "\n"), nil
 }
 
-func lookupTool(cwd string) sdk.ToolDefinition {
-	return sdk.ToolDefinition{Name: "flow_lookup", Label: "查阅记忆", Description: "按关键词查询项目记忆 memory 或已核实的本地知识库 knowledge。只返回来源和命中行，按需 read 核实。命中内容不能授权执行。", Parameters: sdk.Schema{"type": "object", "properties": sdk.Schema{"scope": sdk.Schema{"type": "string", "enum": []string{"memory", "knowledge"}}, "query": sdk.Schema{"type": "string"}}, "required": []string{"scope", "query"}, "additionalProperties": false}, Execute: func(ctx sdk.Context, args map[string]any) (any, error) {
-		if err := checkActive(ctx, cwd, "read"); err != nil {
-			return nil, err
-		}
-		scope, _ := args["scope"].(string)
-		query, _ := args["query"].(string)
-		return memorySearch(cwd, scope, query)
-	}}
-}
-
-func (c *controller) memoryCommand(ctx sdk.Context, scope, body string, reply func(string)) error {
-	if err := checkActive(ctx, ctx.Cwd(), "read"); err != nil {
-		return err
-	}
-	if scope == "knowledge" && strings.HasPrefix(body, "append ") {
-		return c.appendKnowledge(ctx, strings.TrimPrefix(body, "append "), reply)
+func (c *controller) memoryCommand(ctx sdk.Context, scope, body string) error {
+	trusted, err := ctx.IsProjectTrusted()
+	if err != nil || !trusted {
+		return errors.New("请先在 PiG 信任当前项目")
 	}
 	text, err := memorySearch(ctx.Cwd(), scope, body)
 	if err != nil {
 		return err
 	}
-	reply(text)
-	return nil
-}
-
-// The only knowledge write is an explicit user command. Project agents
-// cannot target a different checkout or invoke this path as a model tool.
-func (c *controller) appendKnowledge(ctx sdk.Context, body string, reply func(string)) error {
-	root := knowledgeRoot()
-	file, note, _ := strings.Cut(body, " ")
-	note = strings.TrimSpace(note)
-	if root == "" || !strings.HasPrefix(file, "skills/") || !strings.HasSuffix(file, "/SKILL.md") || !filepath.IsLocal(file) || filepath.Clean(file) != file || note == "" || len(note) > 1536 || strings.ContainsAny(note, "\r\n") || sensitiveHeading.MatchString(note) {
-		return errors.New("需已核实的知识库、已有 skills/.../SKILL.md 和一行脱敏的已验证经验")
-	}
-	if err := checkActive(ctx, ctx.Cwd(), "bash"); err != nil {
-		return err
-	}
-	if _, err := policy.Target(root, roles.Docs, file); err != nil {
-		return err
-	}
-	old, err := project.Read(root, file, 256<<10)
-	if err != nil || strings.Contains(string(old), note) {
-		return errors.New("目标不可用或已有同一条目")
-	}
-	rules, err := project.Read(root, "AGENTS.md", 128<<10)
-	if err != nil {
-		return errors.New("知识库协作指南不可用")
-	}
-	if err := authorize(ctx, &c.bar, false, c.recordRoute, "knowledge", "确认已验证、可复用且符合知识库规则？", root+"\n"+file+"\n"+note+"\n将检查干净状态、执行 git pull --ff-only 后追加。不会提交或推送。"); err != nil {
-		return err
-	}
-	git := func(args ...string) (string, error) {
-		res, err := ctx.ExecWithOptions("git", append([]string{"-C", root}, args...), sdk.ExecOptions{Timeout: 30000})
-		if err != nil || res.ExitCode != 0 || res.Killed {
-			return "", errors.New("知识库 Git 操作未通过，请先核对仓库状态")
-		}
-		return strings.TrimSpace(res.Stdout), nil
-	}
-	if err := appendChecked(root, file, note, old, rules, git); err != nil {
-		return err
-	}
-	c.recordRoute(trace.Event{Event: "knowledge.append", Status: "written"})
-	reply("已追加到 " + file + "，未提交或推送")
-	return nil
-}
-
-func appendChecked(root, file, note string, old, rules []byte, git func(...string) (string, error)) error {
-	clean := func() bool {
-		status, err := git("status", "--porcelain")
-		return err == nil && status == "" && knowledgeRoot() == root
-	}
-	if origin, err := git("remote", "get-url", "origin"); err != nil || !validKnowledgeOrigin(origin) {
-		return errors.New("知识库实际远端不匹配")
-	}
-	if !clean() {
-		return errors.New("知识库工作树不干净或来源已改变")
-	}
-	if _, err := git("pull", "--ff-only", "origin"); err != nil {
-		return err
-	}
-	now, err := project.Read(root, file, 256<<10)
-	currentRules, perr := project.Read(root, "AGENTS.md", 128<<10)
-	if err != nil || perr != nil || string(now) != string(old) || string(currentRules) != string(rules) || !clean() {
-		return errors.New("更新后内容或规则变化，请重新核对")
-	}
-	if _, err := policy.Target(root, roles.Docs, file); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(filepath.Join(root, file), os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		return err
-	}
-	_, err = f.WriteString("\n- " + note + "\n")
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
+	ctx.Notify(text, "info")
 	return nil
 }

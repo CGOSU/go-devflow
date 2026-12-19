@@ -49,9 +49,6 @@ func (p *controlPanel) heading(width int) string {
 			right += "  " + progress
 		}
 	}
-	if p.tab == resumeTab && len(p.tabs[resumeTab]) > 0 && p.tabs[resumeTab][0].action == "resume" {
-		right = fmt.Sprintf("最近 %d 条", len(p.tabs[resumeTab]))
-	}
 	if p.locked || p.warning != "" {
 		right = p.ink("warning", right)
 	}
@@ -65,7 +62,7 @@ func (p *controlPanel) nav(width int) string {
 	if p.section != "" {
 		return p.emphasis(cleanLine(p.section))
 	}
-	names := []string{"操作", "任务", "角色", "工程", "技能", "恢复"}
+	names := []string{"操作", "任务", "角色", "工程", "技能"}
 	if p.detail != "" {
 		return p.emphasis(names[p.tab]) + p.quiet("  /  详情")
 	}
@@ -240,13 +237,6 @@ func (p *controlPanel) row(item panelItem, width int, selected bool) string {
 		return cursor + pair(p.quiet(label)+main(value), meta, w)
 	case p.tab == projectTab || p.tab == skillsTab:
 		return cursor + pair(main(label), p.quiet(meta), w)
-	case p.tab == resumeTab:
-		if w < 45 {
-			label = ""
-		} else {
-			label = cell(label, 14)
-		}
-		return cursor + pair(p.quiet(label)+main(value), meta, w)
 	}
 	return cursor + main(label)
 }
@@ -262,20 +252,18 @@ func (p *controlPanel) hint(width int, item panelItem) string {
 		}
 	case tasksTab:
 		if width < 39 {
-			return roleLabels[item.role] + "  " + item.hint
+			return item.role.Label() + "  " + item.hint
 		}
 		if item.hint != "" {
-			return "验收  " + item.hint
+			return "状态  " + item.hint
 		}
 	case rolesTab:
 		if width < 48 {
 			return item.value
 		}
-		return "模型来源  " + item.hint
+		return item.hint
 	case projectTab, skillsTab:
 		return item.hint
-	case resumeTab:
-		return "编号  " + item.hint
 	}
 	return ""
 }
@@ -297,7 +285,7 @@ func (p *controlPanel) bodyHeight(width int) int {
 	if p.roleMessage != "" || p.locked {
 		roles++
 	}
-	return min(11, max(3, actions, tasks, roles, len(p.tabs[projectTab])+1, len(p.tabs[skillsTab])+1, len(p.tabs[resumeTab])+1))
+	return min(11, max(3, actions, tasks, roles, len(p.tabs[projectTab])+1, len(p.tabs[skillsTab])+1))
 }
 
 func (p *controlPanel) Render(width int) []string {

@@ -1,6 +1,6 @@
 [tasks.dev]
 description = "从当前源码启动 PiG 和 DevFlow"
-run = 'exec "${PIG_BIN:-pig}" -e "$PWD" -e builtin:codemode --tools read,grep,find,ls,edit,write,bash,codemode,devflow_dispatch'
+run = 'exec "${PIG_BIN:-pig}" -e "$PWD" -e builtin:codemode'
 
 [tasks.build]
 description = "构建本机 DevFlow、发行包及 SHA-256 校验文件"
