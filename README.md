@@ -75,7 +75,11 @@ DevFlow 注册 5 个简洁顶层工具，原生读写和命令工具保持原名
   1. **职责恢复门**：会话压缩、重启恢复或切分支后激活，须先调用 `switch_role` 确认角色才放行执行类工具；
   2. **用户停止门**：`停止工作` / `/devflow stop` 后仅允许只读与 `status`，直到显式 `继续` 或 `/devflow resume`；
   3. **未知结果门**：任务执行中异常中断或重启时标记为 `outcomeUnknown`，禁止自动重放，须核对副作用后执行 `/devflow retry --confirm-unknown`。
-- **首轮大结果预览（First-Pass ObservationPack）**：对超过 6 KiB（架构师 8 KiB）的成功纯文本输出（`read`/`grep`/`find`/`ls`/`bash`）直接生成包含首尾、关键报错片段与 `df_` 编号的预览，不事后改写历史，避免破坏缓存前缀。
+- **首轮大结果预览（First-Pass ObservationPack）与省 Token 提示**：
+  - 对受信任项目中超过 6 KiB（架构师 8 KiB）的成功纯文本输出（`read`/`grep`/`find`/`ls`/`bash`）直接生成包含首尾、报错/退出码片段与 `df_` 归档编号的预览，不事后改写历史，避免破坏 Prompt Cache 前缀；
+  - **单次卡片**：预览头部直接显示本次节省量、压缩比与体积变化（`省≈X tok (-Y%) · 原文 → 预览 · 归档 df_xxx`）；
+  - **底部状态栏**：触发精简时即时刷新并高亮显示累计节省，按终端宽度三档自适应（`↓省≈3.0k tok (-75%)` → `↓省≈3.0k tok` → `↓≈3.0k`）；
+  - **回合汇总**：有精简的回合结束时弹出 1 条汇总轻提示，不刷屏；`/devflow status` 与 `/devflow` 面板可查看完整统计明细。
 - **确定性护栏（零额外模型调用）**：`edit` 误传 `offset`/`limit` 拦截与重复匹配/重叠错误归类；连续 3 次重复只读/同错/纯 `status` 轮询附尾注纠偏，连续 6 次重复读或空转轮询中止本轮。
 
 ## 配置文件（`.devflow.json` 版本 2，可选）
@@ -97,9 +101,28 @@ DevFlow 注册 5 个简洁顶层工具，原生读写和命令工具保持原名
 
 - `workflowMode`：`auto`（不超过 2 项任务默认跳过队列编排，除非 `orchestration: "required"`）、`on`（始终编排）、`off`（拒绝创建队列）。
 
+## `skill-config` 与知识库联动
+
+PiG 宿主配置位于 `~/.pig`（不会自动读取 `~/.pi`）：
+
+- **在 PiG 中启用 `skill-config` 技能**：
+  ```sh
+  pig install git:github.com/CGOSU/pi-skill-config
+  # 或直接安装本机已有副本：
+  pig install ~/.pi/agent/git/github.com/CGOSU/pi-skill-config
+  ```
+- **清单比对与同步检查**：DevFlow 的 `/devflow skills`、`sync`、`ack` 与面板「技能」页会自动读取用户级 `pi-skill-config` 清单（优先读取 `DEVFLOW_SKILL_CONFIG` 环境变量指定的绝对路径，否则回退读取 `~/.pi/agent` 中已安装的 `pi-skill-config`）。
+- **跨项目知识库**：设置 `DEVFLOW_KNOWLEDGE_DIR` 指向已核实的本地 `CGOSU/knowledge` 检出后，可使用 `/devflow knowledge <关键词>` 或面板「工程 → 知识库」只读检索。
+
 ## 构建与验证
 
+### AI 验证
+
+按改动范围优先运行增量检查，交付前确认完整检查通过：
+
 ```sh
+mise run lint . ./internal/...
+mise run test . ./internal/...
 mise run check
 mise run build
 PIG_BIN="$PWD/dist/devflow" DEVFLOW_BUILT=1 go test -count=1 ./integration
