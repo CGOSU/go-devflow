@@ -669,11 +669,7 @@ func (c *controller) statusProgressLabel() string {
 	if wf == nil {
 		return ""
 	}
-	done, total := wf.Progress()
-	if total == 0 {
-		return wf.PhaseLabel()
-	}
-	return fmt.Sprintf("%s %d/%d", wf.PhaseLabel(), done, total)
+	return wf.ProgressLabel(" ")
 }
 
 func (c *controller) refreshStatus(ctx sdk.Context) {

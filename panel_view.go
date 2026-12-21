@@ -17,7 +17,6 @@ type controlPanel struct {
 	goal, warning                 string
 	pickerStep                    int
 	pending                       bool
-	completed, total              int
 	theme                         sdk.UITheme
 	height                        func() int
 	tabs                          [tabCount][]panelItem

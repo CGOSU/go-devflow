@@ -1,11 +1,56 @@
 package workflow
 
 import (
+	"strings"
 	"testing"
 
 	"devflow/internal/policy"
 	"devflow/internal/roles"
 )
+
+func TestProgressLabelTracksCurrentStep(t *testing.T) {
+	st, err := NewPlan("s1", "交付", nil, []StepInput{
+		{ID: "docs", Role: string(roles.Docs), Task: "更新文档", DependsOn: []string{"code"}},
+		{ID: "code", Role: string(roles.Developer), Task: "实现功能"},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string, completed int) {
+		t.Helper()
+		if got := st.ProgressLabel(" "); got != want {
+			t.Fatalf("progress label = %q, want %q", got, want)
+		}
+		if done, total := st.Progress(); done != completed || total != 2 {
+			t.Fatalf("completed = %d/%d, want %d/2", done, total, completed)
+		}
+	}
+	check("待派发 0/2", 0)
+	st.StartNext()
+	check("执行中 1/2", 0)
+	if err := st.BlockCurrent("code", "等待确认", false); err != nil {
+		t.Fatal(err)
+	}
+	check("已暂停 0/2", 0)
+	if err := st.Retry("code", false); err != nil {
+		t.Fatal(err)
+	}
+	st.StartNext()
+	check("执行中 1/2", 0)
+	if _, err := st.CompleteCurrent("code", "实现完成", nil); err != nil {
+		t.Fatal(err)
+	}
+	check("待派发 1/2", 1)
+	st.StartNext()
+	check("执行中 2/2", 1)
+	if got := st.Display(); !strings.Contains(got, "执行中 · 2/2") {
+		t.Fatalf("unexpected status: %s", got)
+	}
+	if _, err := st.CompleteCurrent("docs", "文档完成", nil); err != nil {
+		t.Fatal(err)
+	}
+	check("已完成 2/2", 2)
+}
 
 func TestShouldOrchestrate(t *testing.T) {
 	if _, err := ShouldOrchestrate(policy.WorkflowOff, 5, ""); err == nil {

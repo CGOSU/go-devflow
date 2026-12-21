@@ -65,8 +65,7 @@ func (c *controller) panelSnapshot(ctx sdk.Context) (*controlPanel, policy.Confi
 
 	p.info = c.statusSummary(ctx)
 	if wf != nil {
-		p.phase = wf.PhaseLabel()
-		p.completed, p.total = wf.Progress()
+		p.phase = wf.ProgressLabel(" ")
 		p.goal = wf.Summary
 		for _, t := range wf.Tasks {
 			if t.Status == workflow.TaskSuperseded {

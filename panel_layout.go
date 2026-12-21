@@ -41,14 +41,6 @@ func (p *controlPanel) heading(width int) string {
 		return pair(p.theme.Bold(cleanLine(p.phase)), p.quiet(fmt.Sprintf("%d / 3", p.pickerStep)), width)
 	}
 	right := p.phase
-	if p.total > 0 {
-		progress := fmt.Sprintf("%d/%d", p.completed, p.total)
-		if width >= 48 && p.completed < p.total {
-			right += "  ·  已完成 " + progress
-		} else {
-			right += "  " + progress
-		}
-	}
 	if p.locked || p.warning != "" {
 		right = p.ink("warning", right)
 	}

@@ -579,6 +579,9 @@ func (s *State) PhaseLabel() string {
 	}
 	switch s.Status {
 	case StatusRunning:
+		if s.CurrentTaskID == "" {
+			return "待派发"
+		}
 		return "执行中"
 	case StatusPaused:
 		switch s.PauseReason {
@@ -600,12 +603,24 @@ func (s *State) PhaseLabel() string {
 	}
 }
 
+// ProgressLabel shows the current step in execution order. Progress itself
+// counts only completed tasks, including when the last step is running.
+func (s *State) ProgressLabel(separator string) string {
+	position, total := s.Progress()
+	if total == 0 {
+		return s.PhaseLabel()
+	}
+	if t := s.CurrentTask(); s.Status == StatusRunning && t != nil && t.Status == TaskInProgress {
+		position++
+	}
+	return fmt.Sprintf("%s%s%d/%d", s.PhaseLabel(), separator, position, total)
+}
+
 func (s *State) Display() string {
 	if s == nil {
 		return "暂无活动工作流"
 	}
-	done, total := s.Progress()
-	lines := []string{fmt.Sprintf("工作流 %s · %s · %d/%d", s.WorkflowID, s.PhaseLabel(), done, total)}
+	lines := []string{fmt.Sprintf("工作流 %s · %s", s.WorkflowID, s.ProgressLabel(" · "))}
 	if s.Summary != "" {
 		lines = append(lines, "目标："+s.Summary)
 	}
