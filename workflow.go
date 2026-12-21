@@ -14,18 +14,75 @@ import (
 	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
+const waitForDispatch = "工作流待派发。请立即结束本轮，由 DevFlow 自动切换角色并派发任务。"
+
+// Only dispatchNextTask starts a task. A role change alone never authorizes work.
+func workflowBlockReason(wf *workflow.State, role roles.Role, recovery bool, tool string, input map[string]any) string {
+	if !wf.Active() || policy.IsWorkflowReadOnlyCall(tool, input) || tool == policy.ToolSessionHandoff {
+		return ""
+	}
+	action, _ := input["action"].(string)
+	if tool == policy.ToolTaskWorkflow && action == "request-replan" {
+		return ""
+	}
+	target, _ := input["role"].(string)
+	if cur := wf.CurrentTask(); wf.Status == workflow.StatusRunning && cur != nil && cur.Status == workflow.TaskInProgress {
+		if tool == policy.ToolSwitchRole {
+			role, _ = roles.Parse(target)
+		}
+		if role != cur.Role {
+			return fmt.Sprintf("当前任务 %s 只能由 %s 执行，请确认该角色后继续。", cur.ID, cur.Role)
+		}
+		return ""
+	}
+	// A restored session must be able to clear recovery before agent_settled.
+	if tool == policy.ToolSwitchRole && recovery {
+		if !role.Valid() {
+			role = roles.Architect
+		}
+		if target == string(role) {
+			return ""
+		}
+		return fmt.Sprintf("请先用 switch_role 确认 %s 职责，等待工作流派发。", role)
+	}
+	switch wf.Status {
+	case workflow.StatusPaused:
+		if wf.PauseReason == workflow.PauseReview {
+			return "工作流待审阅，请等待用户执行 /devflow resume。"
+		}
+		if tool == policy.ToolTaskWorkflow && (action == "retry" || action == "resume") {
+			return ""
+		}
+		return "工作流已暂停，请先核对阻塞原因和任务状态。"
+	case workflow.StatusReplanning:
+		if (tool == policy.ToolTaskWorkflow && action == "replan") || (tool == policy.ToolSwitchRole && target == string(roles.Architect)) {
+			return ""
+		}
+		return "正在重规划，请结束本轮，等待架构师提交新计划。"
+	default:
+		return waitForDispatch
+	}
+}
+
+func workflowResult(message string, wf *workflow.State) string {
+	if wf.Status == workflow.StatusRunning && wf.CurrentTaskID == "" {
+		message += waitForDispatch
+	}
+	return message + "\n" + wf.Display()
+}
+
 func (c *controller) taskWorkflowTool() sdk.ToolDefinition {
 	return sdk.ToolDefinition{
 		Name:          policy.ToolTaskWorkflow,
 		Label:         "任务工作流",
 		ExecutionMode: "sequential",
-		Description:   "管理单一扁平任务工作流：plan（仅架构师）、replan（仅架构师）、request-replan、complete、block、status、resume、retry、cancel。",
+		Description:   "管理单一扁平任务工作流：plan（仅架构师）、replan（仅架构师）、request-replan、complete、block、status、resume、retry。进入待派发状态后立即结束本轮。",
 		Parameters: sdk.Schema{
 			"type": "object",
 			"properties": map[string]any{
 				"action": sdk.Schema{
 					"type": "string",
-					"enum": []string{"plan", "replan", "request-replan", "complete", "block", "status", "resume", "retry", "cancel"},
+					"enum": []string{"plan", "replan", "request-replan", "complete", "block", "status", "resume", "retry"},
 				},
 				"summary":        sdk.Schema{"type": "string", "description": "工作流目标摘要（plan/replan）或重规划方向（request-replan）"},
 				"constraints":    sdk.Schema{"type": "array", "items": sdk.Schema{"type": "string"}, "description": "工作流全局约束"},
@@ -85,6 +142,9 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 	}
 	_, hasConstraints := raw["constraints"]
 
+	if args.Action == "cancel" {
+		return nil, errors.New("仅用户可通过 /devflow cancel 或面板取消工作流")
+	}
 	if args.Action != "status" {
 		trusted, err := ctx.IsProjectTrusted()
 		if err != nil || !trusted {
@@ -140,7 +200,7 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 			ctx.Notify("DevFlow · 架构规划已保存，等待用户审阅。确认后执行 /devflow resume。", "info")
 			return "已保存架构规划（等待用户审阅后执行 /devflow resume）。\n" + next.Display(), nil
 		}
-		return "已保存架构规划，本轮结束后将自动切换角色并派发首个任务。\n" + next.Display(), nil
+		return workflowResult("已保存架构规划。", next), nil
 
 	case "request-replan":
 		if wf == nil || !wf.Active() {
@@ -172,7 +232,7 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 			return nil, err
 		}
 		c.recordTrace(trace.Event{Event: "workflow.replanned", Role: string(role), Status: wf.Status})
-		return "已应用重规划。\n" + wf.Display(), nil
+		return workflowResult("已应用重规划。", wf), nil
 
 	case "complete":
 		if wf == nil {
@@ -200,7 +260,7 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 		if wf.Status == workflow.StatusReplanning {
 			return "当前任务已完成，本轮结束后将切换架构师处理待定重规划。\n" + wf.Display(), nil
 		}
-		return "当前任务已完成，本轮结束后将自动派发下一就绪任务。\n" + wf.Display(), nil
+		return workflowResult("当前任务已完成。", wf), nil
 
 	case "block":
 		if wf == nil {
@@ -232,7 +292,7 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 		if err := c.persistWorkflow(ctx, wf); err != nil {
 			return nil, err
 		}
-		return "工作流已恢复，本轮结束后将派发下一任务。\n" + wf.Display(), nil
+		return workflowResult("工作流已恢复。", wf), nil
 
 	case "retry":
 		if wf == nil {
@@ -245,19 +305,7 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 		if err := c.persistWorkflow(ctx, wf); err != nil {
 			return nil, err
 		}
-		return "任务已重新排队，本轮结束后将派发。\n" + wf.Display(), nil
-
-	case "cancel":
-		if wf == nil {
-			return nil, errors.New("当前没有活动工作流")
-		}
-		if err := wf.Cancel(); err != nil {
-			return nil, err
-		}
-		if err := c.persistWorkflow(ctx, wf); err != nil {
-			return nil, err
-		}
-		return "工作流已取消。", nil
+		return workflowResult("任务已重新排队。", wf), nil
 
 	default:
 		return nil, fmt.Errorf("未知 action %q", args.Action)

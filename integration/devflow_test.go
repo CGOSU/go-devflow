@@ -418,6 +418,59 @@ func TestFlatWorkflowAutoDispatchWithTDDFailure(t *testing.T) {
 	}
 }
 
+func TestWorkflowRequiresDispatchAndUserCancellation(t *testing.T) {
+	dir := t.TempDir()
+	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
+		check := func(want string) {
+			if got := lastToolResultText(req); !strings.Contains(got, want) {
+				t.Errorf("step %d: wanted %q in %q", step, want, got)
+			}
+		}
+		switch step {
+		case 1:
+			return tc("a1", "switch_role", `{"role":"architect"}`)
+		case 2:
+			return tc("a2", "task_workflow", `{"action":"plan","summary":"按序交付","orchestration":"required","tasks":[{"id":"code","role":"developer-test","task":"开发"},{"id":"docs","role":"docs-commit","task":"文档","dependsOn":["code"]}]}`)
+		case 3:
+			return tc("a3", "switch_role", `{"role":"developer-test"}`)
+		case 4:
+			check("待派发")
+			return tc("a4", "task_workflow", `{"action":"complete","taskId":"code","completionSummary":"提前完成"}`)
+		case 5:
+			check("待派发")
+			return sseReply{Text: "等待派发"}
+		case 6:
+			return tc("a5", "switch_role", `{"role":"docs-commit"}`)
+		case 7:
+			check("developer-test")
+			return tc("a6", "task_workflow", `{"action":"complete","taskId":"code","completionSummary":"开发完成"}`)
+		case 8:
+			check("待派发")
+			return tc("a7", "bash", `{"command":"touch premature"}`)
+		case 9:
+			check("待派发")
+			return tc("a8", "write", `{"path":"premature","content":"提前执行"}`)
+		case 10:
+			check("待派发")
+			return sseReply{Text: "等待下一任务"}
+		case 11:
+			return tc("a9", "task_workflow", `{"action":"cancel"}`)
+		case 12:
+			return tc("a10", "task_workflow", `{"action":"status"}`)
+		case 13:
+			check("执行中 · 2/2")
+		}
+		return sseReply{Text: "等待用户操作"}
+	})
+	h := startHost(t, dir, srv.URL, hostOptions{})
+	h.promptAndWaitRuns("dispatch", "验证派发约束", 3)
+	h.sendCommand("cancel", "/devflow cancel", "工作流已取消")
+	h.sendCommand("status", "/devflow status", "已取消 · 1/2")
+	if _, err := os.Stat(filepath.Join(dir, "premature")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected side effect before dispatch: %v", err)
+	}
+}
+
 func TestFirstPassPreviewAndObsRecall(t *testing.T) {
 	dir := t.TempDir()
 	big := strings.Repeat("normal log line\n", 300) +

@@ -67,12 +67,14 @@ DevFlow 注册 5 个简洁顶层工具，原生读写和命令工具保持原名
 | 工具 | 用途 |
 | --- | --- |
 | `switch_role` | 切换或确认 `architect`、`developer-test`、`docs-commit`，应用对应模型与推理等级，解除恢复门 |
-| `task_workflow` | 管理单一扁平任务队列：`plan`、`replan`、`request-replan`、`complete`、`block`、`status`、`resume`、`retry`、`cancel` |
+| `task_workflow` | 管理单一扁平任务队列：`plan`、`replan`、`request-replan`、`complete`、`block`、`status`、`resume`、`retry`。取消队列仅限用户执行 `/devflow cancel` 或在面板确认 |
 | `devflow_obs` | 只读回查当前会话被首轮精简的大段输出（`list` / `search` / `recall`） |
 | `session_handoff` | 准备不超过 32 KiB 的结构化交接包（目标、约束、完成/待办、关键决策、已排除路径），随后由用户执行 `/devflow fresh` 切换新会话 |
-| `devflow_research` | 可选只读调研子代理。隔离的 PiG 内存子会话仅开放 `read`/`grep`/`find`/`ls`，只带回精炼结论，并将宿主报告的用量及费用计入主会话统计。首轮预览的节省量单独估算 |
+| `devflow_research` | 隔离的只读子会话仅开放 `read`/`grep`/`find`/`ls`。调研满 2 分钟时提醒子会话汇总已有证据，满 3 分钟时中止并报告超时。即便超时或取消，宿主报告的用量及费用仍计入主会话统计。首轮预览的节省量单独估算 |
 
 ### 职责边界（统一在 `tool_call` 硬守卫）
+
+工作流进入「待派发」后，模型应立即结束本轮。DevFlow 在 `agent_settled` 时切换角色并派发下一项任务。待派发期间可只读检查、查询状态，不能自行换角开工、写文件、执行命令或提前报完成。已派发的任务只能由指定角色执行。暂停或重规划期间也会拦截执行类工具。未启用队列或已结束的工作流不限制正常切角。
 
 | 角色 | 职责与权限 |
 | --- | --- |

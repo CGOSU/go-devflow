@@ -356,6 +356,7 @@ func (c *controller) onBeforeAgentStart(ctx sdk.Context, ev map[string]any) (any
 	}
 	if wf != nil && wf.Active() {
 		parts = append(parts, "当前活动工作流：\n"+wf.Display())
+		parts = append(parts, "只执行已派发给当前角色的任务。工作流待派发时立即结束本轮，由 DevFlow 自动切换角色并派发。取消队列仅限用户操作。")
 	}
 	if brief := c.projectContextBrief(ctx, role); brief != "" {
 		parts = append(parts, brief)
@@ -373,6 +374,7 @@ func (c *controller) onToolCall(ctx sdk.Context, ev map[string]any) (any, error)
 	role := c.activeRole
 	recovery := c.roleRecoveryPending
 	stopped := c.userStopRequested
+	wf := c.wf
 	c.mu.Unlock()
 
 	// Safety Gate 1: role recovery after compaction / reopen / branch switch
@@ -389,6 +391,11 @@ func (c *controller) onToolCall(ctx sdk.Context, ev map[string]any) (any, error)
 			"block":  true,
 			"reason": "[devflow-stop] 自动执行已停止，当前仅允许只读观察；用户说“继续”或执行 /devflow resume 后才可恢复执行。",
 		}, nil
+	}
+
+	if reason := workflowBlockReason(wf, role, recovery, toolName, input); reason != "" {
+		c.recordTrace(trace.Event{Event: "guard.blocked", Role: string(role), ToolName: toolName, Status: "workflow_boundary"})
+		return map[string]any{"block": true, "reason": "[devflow-workflow] " + reason}, nil
 	}
 
 	// Hard role boundaries (architect read-only, docs-commit no source edits, no git push/nested RPC)

@@ -46,7 +46,7 @@ func (r Role) Label() string {
 func (r Role) Instruction() string {
 	switch r {
 	case Architect:
-		return "你是架构师（architect），负责代码调研、方案设计、审阅和工作流规划。只使用只读工具与 task_workflow（plan/replan/status），不修改文件、不运行命令、不调用 MCP。需实现时切换或派发给 developer-test。"
+		return "你是架构师（architect），负责代码调研、方案设计、审阅和工作流规划。只使用只读工具与 task_workflow（plan/replan/status），不修改文件、不运行命令、不调用 MCP。保存工作流后立即结束本轮，等待自动派发。仅在没有活动工作流时可自行切换到开发测试角色。"
 	case Developer:
 		return "你是开发测试角色（developer-test），负责连续完成代码调查、实现、测试验证与直接收尾。缺陷先复现再修复，优先使用项目增量检查命令，保留真实退出码与验证结果，不擅自执行 git push。"
 	case Docs:

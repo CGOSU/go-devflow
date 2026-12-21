@@ -13,14 +13,17 @@ import (
 	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
-const maxResearchOutputBytes = 12 << 10
+const (
+	maxResearchOutputBytes = 12 << 10
+	researchTimeout        = 3 * time.Minute
+)
 
 func (c *controller) researchTool() sdk.ToolDefinition {
 	return sdk.ToolDefinition{
 		Name:          policy.ToolResearch,
 		Label:         "独立只读调研",
 		ExecutionMode: "sequential",
-		Description:   "在隔离的只读子会话中执行重型代码调研（仅开放 read/grep/find/ls），只把精炼结论带回主会话，不污染主上下文，不修改文件、不运行命令。",
+		Description:   "在隔离的只读子会话中调研一个明确问题（仅开放 read/grep/find/ls，限时 3 分钟）。限定目录和关注点，只把精炼结论带回主会话。",
 		Parameters: sdk.Schema{
 			"type": "object",
 			"properties": map[string]any{
@@ -92,7 +95,7 @@ func (c *controller) executeResearch(ctx sdk.Context, args map[string]any) (any,
 			NoPromptTemplates: true,
 			NoThemes:          true,
 			AppendSystemPrompt: []string{
-				"你是独立只读代码调研助手。仅使用 read/grep/find/ls 核对真实代码与行号，禁止猜测。结束时请直接给出简洁结构化结论：关键文件路径与行号、调用链或根因、风险与未确认项。",
+				"你是独立只读代码调研助手。仅使用 read/grep/find/ls 核对真实代码与行号，禁止猜测。限时 3 分钟，先搜索再按需读取片段。优先返回关键文件路径与行号、调用链或根因、风险与未确认项。",
 			},
 		},
 	}
@@ -104,25 +107,14 @@ func (c *controller) executeResearch(ctx sdk.Context, args map[string]any) (any,
 	}
 	defer session.Dispose()
 
-	run, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	go func() {
-		select {
-		case <-ctx.Done():
-			cancel()
-		case <-run.Done():
-		}
-	}()
-
-	expand := false
-	promptErr := session.Prompt(run, task, sdk.PromptOptions{Source: "extension", ExpandPromptTemplates: &expand})
+	promptErr := promptResearch(ctx.Done(), session, task)
 	// Even a failed run can have completed billable turns. Read the isolated
 	// session once, without copying its transcript into the main session.
 	if err := recordResearchUsage(ctx, session, provider, modelID); err != nil {
 		ctx.Notify("DevFlow · 未能记录调研子会话用量："+err.Error(), "warning")
 	}
 	if promptErr != nil {
-		return nil, fmt.Errorf("调研子会话执行失败：%w", promptErr)
+		return nil, promptErr
 	}
 	answer, err := session.GetLastAssistantText()
 	if err != nil {
@@ -140,6 +132,56 @@ func (c *controller) executeResearch(ctx sdk.Context, args map[string]any) (any,
 		out = out[:maxResearchOutputBytes] + "\n...[已截断]"
 	}
 	return "[DevFlow 独立只读调研结论]\n" + out, nil
+}
+
+type researchSession interface {
+	Prompt(context.Context, string, ...sdk.PromptOptions) error
+	Steer(string, ...sdk.PromptImage) error
+}
+
+func promptResearch(done <-chan struct{}, session researchSession, task string) error {
+	select {
+	case <-done:
+		return fmt.Errorf("调研子会话已取消：%w", context.Canceled)
+	default:
+	}
+	run, cancel := context.WithTimeout(context.Background(), researchTimeout)
+	go func() {
+		select {
+		case <-done:
+			cancel()
+		case <-run.Done():
+		}
+	}()
+
+	// Give the child a chance to report partial findings before the hard stop.
+	reminded := make(chan struct{})
+	timer := time.AfterFunc(researchTimeout-time.Minute, func() {
+		defer close(reminded)
+		if run.Err() == nil {
+			_ = session.Steer("调研时间即将用完。请停止调用工具，立即汇总已核实的证据和未确认项。")
+		}
+	})
+	expand := false
+	err := session.Prompt(run, task, sdk.PromptOptions{Source: "extension", ExpandPromptTemplates: &expand})
+	// PiG can return nil after aborting a child. Snapshot the cause before
+	// accounting for usage or disposing the session.
+	if cause := run.Err(); cause != nil {
+		err = cause
+	}
+	cancel()
+	if !timer.Stop() {
+		<-reminded
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("调研子会话超时（上限 %v），请缩小目录或问题范围后再调研：%w", researchTimeout, err)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("调研子会话已取消：%w", err)
+	case err != nil:
+		return fmt.Errorf("调研子会话执行失败：%w", err)
+	}
+	return nil
 }
 
 func recordResearchUsage(ctx sdk.Context, session *sdk.AgentSession, provider, model string) error {
