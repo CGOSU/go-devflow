@@ -125,6 +125,7 @@ func (c *controller) switchRole(ctx sdk.Context, role roles.Role, taskHint strin
 	prev := c.activeRole
 	wasRecovery := c.roleRecoveryPending
 	c.activeRole = role
+	c.compactDispatch = nil
 	c.roleRecoveryPending = false
 	c.mu.Unlock()
 
@@ -142,15 +143,29 @@ func (c *controller) switchRole(ctx sdk.Context, role roles.Role, taskHint strin
 
 func (c *controller) enterRoleRecovery(ctx sdk.Context, reason string) {
 	c.mu.Lock()
-	c.roleRecoveryPending = true
+	c.armRecoveryLocked(reason)
 	c.mu.Unlock()
 	_ = ctx.AppendEntry(entryRecovery, recoveryEntryData{Status: "pending", Reason: reason})
 	c.refreshStatus(ctx)
 }
 
+func (c *controller) armRecoveryLocked(reason string) {
+	// Only a new threshold recovery at a ready task boundary can be
+	// acknowledged by the scheduler. A replaced queue invalidates it.
+	c.compactDispatch = nil
+	if reason == "threshold" && c.agentActive && !c.roleRecoveryPending && !c.userStopRequested &&
+		c.wf.NextReadyTask() != nil && !c.wf.HasUnknownOutcome() {
+		c.compactDispatch = c.wf
+	}
+	c.roleRecoveryPending = true
+}
+
 func (c *controller) setUserStop(ctx sdk.Context, stopped bool, reason string) {
 	c.mu.Lock()
 	c.userStopRequested = stopped
+	if stopped {
+		c.compactDispatch = nil
+	}
 	c.mu.Unlock()
 	_ = ctx.AppendEntry(entryStop, stopEntryData{Stopped: stopped, Reason: reason})
 	c.refreshStatus(ctx)
@@ -159,6 +174,10 @@ func (c *controller) setUserStop(ctx sdk.Context, stopped bool, reason string) {
 func (c *controller) restoreSession(ctx sdk.Context, reason string) {
 	c.mu.Lock()
 	c.activeRole = ""
+	c.compactDispatch = nil
+	c.lastIdleHint = ""
+	c.agentActive = false
+	c.lastAssistantStop = ""
 	c.wf = nil
 	c.handoffPkg = nil
 	c.roleRecoveryPending = false
@@ -253,6 +272,7 @@ func (c *controller) persistWorkflow(ctx sdk.Context, wf *workflow.State) error 
 	}
 	c.mu.Lock()
 	c.wf = wf
+	c.lastIdleHint = ""
 	if wf.Status != workflow.StatusReplanning {
 		c.replanDispatched = false
 	}

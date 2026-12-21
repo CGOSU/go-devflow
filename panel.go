@@ -60,6 +60,7 @@ func (c *controller) panelSnapshot(ctx sdk.Context) (*controlPanel, policy.Confi
 	wf := c.wf.Clone()
 	stopped := c.userStopRequested
 	recovery := c.roleRecoveryPending
+	idle := !c.agentActive
 	hasHandoff := c.handoffPkg != nil
 	c.mu.Unlock()
 
@@ -123,16 +124,14 @@ func (c *controller) panelSnapshot(ctx sdk.Context) (*controlPanel, policy.Confi
 	if hasHandoff {
 		p.add(actionsTab, panelItem{label: "切换新会话（/devflow fresh）", meta: "交接已就绪", hint: "预览确认后将交接摘要带入新主会话", action: "fresh"})
 	}
-	if stopped {
+	if stopped && !wf.HasUnknownOutcome() {
 		p.add(actionsTab, panelItem{label: "解除停止并继续", meta: "恢复执行", hint: "解除用户停止保护", action: "resume"})
 	}
 	if wf != nil && wf.Active() {
-		if wf.Status == workflow.StatusPaused {
-			if wf.HasUnknownOutcome() {
-				p.add(actionsTab, panelItem{label: "确认核对后重试未知任务", meta: "需核对副作用", hint: "确认外部副作用无误后再重试", action: "retry", body: "--confirm-unknown", confirm: "确认已核对未知任务的副作用并重新排队？"})
-			} else {
-				p.add(actionsTab, panelItem{label: "恢复工作流", meta: wf.PhaseLabel(), hint: "继续执行后续任务", action: "resume"})
-			}
+		if wf.HasUnknownOutcome() {
+			p.add(actionsTab, panelItem{label: "确认核对后重试未知任务", meta: "需核对副作用", hint: "确认外部副作用无误后再重试", action: "retry", body: "--confirm-unknown", confirm: "确认已核对未知任务的副作用并重新排队？"})
+		} else if !stopped && idle && (wf.Status == workflow.StatusPaused || wf.NextReadyTask() != nil || wf.Status == workflow.StatusReplanning) {
+			p.add(actionsTab, panelItem{label: "恢复工作流", meta: wf.PhaseLabel(), hint: idleWorkflowHint(wf, false, recovery), action: "resume"})
 		}
 		p.add(actionsTab, panelItem{label: "停止自动执行", meta: "仅允许只读", hint: "激活停止保护", action: "stop"})
 		p.add(actionsTab, panelItem{label: "取消当前工作流", meta: "结束队列", hint: "取消队列，不回滚已修改文件", action: "cancel", confirm: "确认取消当前工作流？"})

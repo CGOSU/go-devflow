@@ -197,7 +197,6 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 		}
 		c.recordTrace(trace.Event{Event: "workflow.planned", Role: string(role), Status: next.Status})
 		if next.Status == workflow.StatusPaused {
-			ctx.Notify("DevFlow · 架构规划已保存，等待用户审阅。确认后执行 /devflow resume。", "info")
 			return "已保存架构规划（等待用户审阅后执行 /devflow resume）。\n" + next.Display(), nil
 		}
 		return workflowResult("已保存架构规划。", next), nil
@@ -313,31 +312,45 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 }
 
 func (c *controller) onAgentSettled(ctx sdk.Context, ev map[string]any) (any, error) {
+	aborted, _ := ev["aborted"].(bool)
 	c.mu.Lock()
 	c.agentActive = false
 	stopped := c.userStopRequested
-	recovery := c.roleRecoveryPending
 	lastStop := c.lastAssistantStop
+	abnormal := aborted || lastStop == "error" || lastStop == "aborted"
+	// Only the dispatcher can acknowledge this recovery, by applying the
+	// assigned role. Tool calls remain gated until switchRole succeeds.
+	canResume := c.takeCompactDispatchLocked(aborted)
+	recovery := c.roleRecoveryPending && !canResume
+	expected := c.wf
 	wf := c.wf.Clone()
 	replanSent := c.replanDispatched
 	c.mu.Unlock()
 
-	if wf == nil || !wf.Active() {
+	if !wf.Active() {
 		return nil, nil
 	}
 
 	// Safety Gate 3: if the run ended abnormally (error/aborted) while a task was executing,
 	// mark it outcomeUnknown instead of silently re-dispatching.
-	aborted, _ := ev["aborted"].(bool)
-	if wf.CurrentTaskID != "" && (aborted || lastStop == "error" || lastStop == "aborted") {
+	if wf.CurrentTaskID != "" && abnormal {
 		if wf.MarkCurrentUnknown("本轮执行异常中断或失败，请先核对已产生的副作用后再决定重试") {
-			_ = c.persistWorkflow(ctx, wf)
-			ctx.Notify("DevFlow · 当前任务执行异常中断，已标记为结果未知。核对后执行 /devflow retry --confirm-unknown。", "warning")
+			if err := c.persistWorkflow(ctx, wf); err != nil {
+				ctx.Notify("DevFlow · 任务异常中断，保存结果未知状态失败，请先核对现场："+err.Error(), "error")
+				return nil, nil
+			}
 		}
+		c.warnIfIdle(ctx)
 		return nil, nil
 	}
 
-	if stopped || recovery {
+	if abnormal && !stopped && wf.NextReadyTask() != nil {
+		c.enterRoleRecovery(ctx, "interrupted")
+		ctx.Notify("DevFlow · 回合异常中断，未派发下一任务。核对后执行 /devflow resume。", "warning")
+		return nil, nil
+	}
+	if stopped || abnormal || recovery || wf.HasUnknownOutcome() {
+		c.warnIfIdle(ctx)
 		return nil, nil
 	}
 
@@ -348,14 +361,20 @@ func (c *controller) onAgentSettled(ctx sdk.Context, ev map[string]any) (any, er
 	}
 
 	// Auto-dispatch next ready task in the flat queue
-	if wf.Status == workflow.StatusRunning && wf.CurrentTaskID == "" {
-		c.dispatchNextTask(ctx)
+	if wf.NextReadyTask() != nil {
+		c.dispatchNextTask(ctx, expected)
+	} else {
+		c.warnIfIdle(ctx)
 	}
 	return nil, nil
 }
 
-func (c *controller) dispatchNextTask(ctx sdk.Context) {
+func (c *controller) dispatchNextTask(ctx sdk.Context, expected *workflow.State) {
 	c.mu.Lock()
+	if c.userStopRequested || c.wf != expected || c.wf.HasUnknownOutcome() {
+		c.mu.Unlock()
+		return
+	}
 	wf := c.wf.Clone()
 	c.mu.Unlock()
 	if wf == nil || wf.Status != workflow.StatusRunning || wf.CurrentTaskID != "" {
@@ -363,36 +382,46 @@ func (c *controller) dispatchNextTask(ctx sdk.Context) {
 	}
 	task, ok := wf.StartNext()
 	if !ok {
+		c.warnIfIdle(ctx)
 		return
 	}
 	if _, err := c.switchRole(ctx, task.Role, task.Task); err != nil {
 		_ = wf.BlockCurrent(task.ID, "切换角色失败："+err.Error(), false)
 		_ = c.persistWorkflow(ctx, wf)
-		ctx.Notify("DevFlow · 无法切换到角色 "+string(task.Role)+"："+err.Error(), "error")
+		ctx.Notify("DevFlow · 无法切换到角色 "+string(task.Role)+"，修复配置后执行 /devflow resume。"+err.Error(), "error")
 		return
 	}
 	if err := c.persistWorkflow(ctx, wf); err != nil {
-		ctx.Notify("DevFlow · 保存任务启动状态失败："+err.Error(), "error")
+		ctx.Notify("DevFlow · 保存任务启动状态失败，修复后执行 /devflow resume。"+err.Error(), "error")
 		return
 	}
 	prompt := formatTaskDispatchPrompt(wf, task)
 	trigger := true
 	if err := ctx.SendMessage("devflow.task", prompt, false, sdk.SendMessageOptions{TriggerTurn: &trigger}); err != nil {
+		wf = wf.Clone()
 		wf.MarkCurrentUnknown("派发任务消息失败：" + err.Error())
-		_ = c.persistWorkflow(ctx, wf)
-		ctx.Notify("DevFlow · 派发任务失败："+err.Error(), "error")
+		if saveErr := c.persistWorkflow(ctx, wf); saveErr != nil {
+			ctx.Notify("DevFlow · 派发失败，无法保存结果未知状态。请先核对任务现场。"+saveErr.Error(), "error")
+			return
+		}
+		ctx.Notify("DevFlow · 派发任务失败，核对后执行 /devflow retry --confirm-unknown。"+err.Error(), "error")
 	}
 }
 
 func (c *controller) dispatchReplan(ctx sdk.Context) {
 	c.mu.Lock()
 	wf := c.wf.Clone()
+	stopped := c.userStopRequested
 	c.mu.Unlock()
+	if stopped || wf.HasUnknownOutcome() {
+		c.warnIfIdle(ctx)
+		return
+	}
 	if wf == nil || wf.Status != workflow.StatusReplanning {
 		return
 	}
 	if _, err := c.switchRole(ctx, roles.Architect, wf.PendingRevision); err != nil {
-		ctx.Notify("DevFlow · 切换架构师进行重规划失败："+err.Error(), "error")
+		ctx.Notify("DevFlow · 切换架构师失败，修复后执行 /devflow resume。"+err.Error(), "error")
 		return
 	}
 	c.mu.Lock()
@@ -404,7 +433,7 @@ func (c *controller) dispatchReplan(ctx sdk.Context) {
 		c.mu.Lock()
 		c.replanDispatched = false
 		c.mu.Unlock()
-		ctx.Notify("DevFlow · 派发重规划失败："+err.Error(), "error")
+		ctx.Notify("DevFlow · 派发重规划失败，核对后执行 /devflow resume。"+err.Error(), "error")
 	}
 }
 
@@ -435,10 +464,14 @@ func formatTaskDispatchPrompt(wf *workflow.State, task *workflow.Task) string {
 func (c *controller) resumeCommand(ctx sdk.Context) error {
 	c.mu.Lock()
 	stopped := c.userStopRequested
-	wf := c.wf.Clone()
+	wf := c.wf
+	active := c.agentActive
 	c.mu.Unlock()
 	if wf != nil && wf.HasUnknownOutcome() {
 		return errors.New("存在结果未知的任务，请先核对副作用再执行 /devflow retry --confirm-unknown")
+	}
+	if active && wf.Active() {
+		return errors.New("当前回合尚未结束，请等待本轮结束后再恢复工作流")
 	}
 	if stopped {
 		c.setUserStop(ctx, false, "command-resume")
@@ -448,6 +481,7 @@ func (c *controller) resumeCommand(ctx sdk.Context) error {
 		return nil
 	}
 	if wf.Status == workflow.StatusPaused {
+		wf = wf.Clone()
 		if err := wf.Resume(); err != nil {
 			return err
 		}
@@ -455,7 +489,18 @@ func (c *controller) resumeCommand(ctx sdk.Context) error {
 			return err
 		}
 	}
-	c.dispatchNextTask(ctx)
+	if wf.Status == workflow.StatusReplanning {
+		c.dispatchReplan(ctx)
+	} else if wf.CurrentTaskID != "" {
+		c.mu.Lock()
+		hint := c.idleHintLocked()
+		c.mu.Unlock()
+		if hint != "" {
+			ctx.Notify("DevFlow · "+hint, "info")
+		}
+	} else {
+		c.dispatchNextTask(ctx, wf)
+	}
 	return nil
 }
 
@@ -473,7 +518,7 @@ func (c *controller) retryCommand(ctx sdk.Context, taskID string, confirmUnknown
 	if err := c.persistWorkflow(ctx, wf); err != nil {
 		return err
 	}
-	c.dispatchNextTask(ctx)
+	c.dispatchNextTask(ctx, wf)
 	return nil
 }
 

@@ -39,6 +39,7 @@ type controller struct {
 	runtime             string
 	activeRole          roles.Role
 	roleRecoveryPending bool
+	compactDispatch     *workflow.State // one settlement only, never restored from history
 	userStopRequested   bool
 	wf                  *workflow.State
 	handoffPkg          *handoff.Packet
@@ -55,6 +56,7 @@ type controller struct {
 	replanDispatched    bool
 	activeTools         map[string]bool
 	agentActive         bool
+	lastIdleHint        string
 }
 
 func Extension() *sdk.Extension {
@@ -91,6 +93,7 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 	e.OnEvent("session_start", func(ctx sdk.Context, ev map[string]any) (any, error) {
 		reason, _ := ev["reason"].(string)
 		c.restoreSession(ctx, reason)
+		c.warnIfIdle(ctx)
 		return nil, nil
 	})
 	e.OnEvent("session_tree", func(ctx sdk.Context, ev map[string]any) (any, error) {
@@ -99,6 +102,7 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		c.restoreSession(ctx, "")
 		if oldLeaf != newLeaf {
 			c.enterRoleRecovery(ctx, "branch")
+			c.warnIfIdle(ctx)
 		}
 		return nil, nil
 	})
@@ -109,6 +113,9 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		}
 		c.loops.Reset()
 		c.enterRoleRecovery(ctx, reason)
+		if reason == "manual" {
+			c.warnIfIdle(ctx)
+		}
 		return nil, nil
 	})
 	e.OnEvent("session_shutdown", func(ctx sdk.Context, _ map[string]any) (any, error) {
@@ -118,6 +125,7 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		c.handoffPkg = nil
 		c.draft = nil
 		c.roleRecoveryPending = false
+		c.compactDispatch = nil
 		c.userStopRequested = false
 		c.agentActive = false
 		c.activeTools = map[string]bool{}
@@ -152,21 +160,16 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 	e.OnEvent("agent_start", func(ctx sdk.Context, _ map[string]any) (any, error) {
 		c.mu.Lock()
 		c.agentActive = true
+		c.compactDispatch = nil
 		c.lastAssistantStop = ""
 		c.activeTools = map[string]bool{}
-		stopped := c.userStopRequested
 		c.mu.Unlock()
-		if stopped {
-			// User can still ask read-only questions while stopped; tool_call enforces read-only.
-		}
 		c.savings.beginTurn()
 		c.bar.begin(ctx, c.statusRoleLabel(), c.statusModelLabel(ctx), c.statusProgressLabel())
 		return nil, nil
 	})
 	e.OnEvent("agent_end", func(ctx sdk.Context, _ map[string]any) (any, error) {
-		c.mu.Lock()
-		c.agentActive = false
-		c.mu.Unlock()
+		// PiG can still compact or retry before agent_settled.
 		c.bar.finish(ctx, nil)
 		c.refreshStatus(ctx)
 		if notice := c.savings.finishTurnNotice(); notice != "" {
@@ -356,7 +359,11 @@ func (c *controller) onBeforeAgentStart(ctx sdk.Context, ev map[string]any) (any
 	}
 	if wf != nil && wf.Active() {
 		parts = append(parts, "当前活动工作流：\n"+wf.Display())
-		parts = append(parts, "只执行已派发给当前角色的任务。工作流待派发时立即结束本轮，由 DevFlow 自动切换角色并派发。取消队列仅限用户操作。")
+		if wf.NextReadyTask() != nil && (recovery || stopped) {
+			parts = append(parts, idleWorkflowHint(wf, stopped, recovery)+" 不要声称正在自动派发。")
+		} else {
+			parts = append(parts, "只执行已派发给当前角色的任务。工作流待派发时立即结束本轮，由 DevFlow 自动切换角色并派发。取消队列仅限用户操作。")
+		}
 	}
 	if brief := c.projectContextBrief(ctx, role); brief != "" {
 		parts = append(parts, brief)
@@ -595,6 +602,7 @@ func (c *controller) statusSummary(ctx sdk.Context) string {
 	stopped := c.userStopRequested
 	wf := c.wf.Clone()
 	hasHandoff := c.handoffPkg != nil
+	hint := c.idleHintLocked()
 	c.mu.Unlock()
 
 	var lines []string
@@ -609,6 +617,9 @@ func (c *controller) statusSummary(ctx sdk.Context) string {
 		roleLine += " · 已停止自动执行"
 	}
 	lines = append(lines, roleLine)
+	if hint != "" {
+		lines = append(lines, hint)
+	}
 	previewEnabled := true
 	if cfg, err := c.effectiveConfig(ctx.Cwd()); err == nil {
 		previewEnabled = cfg.PreviewEnabled()

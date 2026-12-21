@@ -28,8 +28,9 @@ type mockReq struct {
 }
 
 type sseReply struct {
-	Text      string
-	ToolCalls []struct {
+	Text         string
+	PromptTokens int
+	ToolCalls    []struct {
 		ID   string
 		Name string
 		Args string
@@ -88,7 +89,11 @@ func startMockLLM(t *testing.T, handler func(step int, req mockReq) sseReply) *h
 			"choices": []map[string]any{{"index": 0, "delta": map[string]any{"role": "assistant", "content": text}, "finish_reason": nil}},
 		})
 		fmt.Fprintf(w, "data: %s\n\n", chunk)
-		fmt.Fprint(w, `data: {"id":"mock","object":"chat.completion.chunk","model":"local","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":40,"completion_tokens":8,"total_tokens":48}}`+"\n\n")
+		tokens := reply.PromptTokens
+		if tokens == 0 {
+			tokens = 40
+		}
+		fmt.Fprintf(w, `data: {"id":"mock","object":"chat.completion.chunk","model":"local","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":%d,"completion_tokens":8,"total_tokens":%d}}`+"\n\n", tokens, tokens+8)
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	t.Cleanup(srv.Close)
@@ -464,6 +469,10 @@ func TestWorkflowRequiresDispatchAndUserCancellation(t *testing.T) {
 	})
 	h := startHost(t, dir, srv.URL, hostOptions{})
 	h.promptAndWaitRuns("dispatch", "验证派发约束", 3)
+	// The last turn ended without completing the assigned task. Warn at
+	// settlement and keep the same recovery advice available in status.
+	h.expectIdleWarning("任务 docs 未报告完成或阻塞")
+	h.sendCommand("idle", "/devflow status", "继续当前任务")
 	h.sendCommand("cancel", "/devflow cancel", "工作流已取消")
 	h.sendCommand("status", "/devflow status", "已取消 · 1/2")
 	if _, err := os.Stat(filepath.Join(dir, "premature")); !os.IsNotExist(err) {
@@ -651,4 +660,62 @@ func TestSafetyGatesStopContinueAndEditGuard(t *testing.T) {
 	if err != nil || string(data) != "yes" {
 		t.Fatalf("expected resumed.txt='yes', got %q (err=%v)", string(data), err)
 	}
+}
+
+func (h *pigHost) expectIdleWarning(want string) {
+	h.t.Helper()
+	for h.lines.Scan() {
+		var e struct{ Type, Method string }
+		if err := json.Unmarshal(h.lines.Bytes(), &e); err != nil {
+			h.t.Fatal(err)
+		}
+		if e.Type == "extension_ui_request" && e.Method == "notify" && strings.Contains(h.lines.Text(), want) {
+			return
+		}
+		if e.Type == "agent_settled" || e.Type == "extension_error" {
+			break
+		}
+	}
+	h.t.Fatalf("missing idle warning %q before %s", want, h.lines.Text())
+}
+
+func TestThresholdBetweenTasks(t *testing.T) {
+	dir := t.TempDir()
+	agent := filepath.Join(dir, "agent")
+	if err := os.MkdirAll(agent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	settings := []byte(`{"compaction":{"enabled":true,"keepRecentTokens":512,"reserveTokens":10000}}`)
+	if err := os.WriteFile(filepath.Join(agent, "settings.json"), settings, 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
+		switch step {
+		case 1:
+			return tc("s1", "switch_role", `{"role":"architect"}`)
+		case 2:
+			return tc("s2", "task_workflow", `{"action":"plan","summary":"交接","orchestration":"required","tasks":[{"id":"T1","role":"developer-test","task":"开发"},{"id":"T2","role":"docs-commit","task":"文档","dependsOn":["T1"]}]}`)
+		case 3:
+			return sseReply{Text: strings.Repeat("历史内容", 6500)}
+		case 4:
+			return tc("s4", "task_workflow", `{"action":"complete","taskId":"T1","completionSummary":"已完成开发","verification":["ok"]}`)
+		case 5:
+			return sseReply{Text: "T1 完成", PromptTokens: 31000}
+		case 6:
+			if b, _ := json.Marshal(req.Messages); !strings.Contains(string(b), "# Conversation") {
+				t.Error("expected a compaction request before T2")
+			}
+			return sseReply{Text: "开发已完成，等待派发文档任务。"}
+		case 7:
+			if b, _ := json.Marshal(req.Messages); !strings.Contains(string(b), "任务派发 · T2") {
+				t.Error("expected T2 to be dispatched immediately after compaction")
+			}
+			return tc("s7", "task_workflow", `{"action":"complete","taskId":"T2","completionSummary":"文档已完成"}`)
+		default:
+			return sseReply{Text: "完成"}
+		}
+	})
+	h := startHost(t, dir, srv.URL, hostOptions{persistSession: true})
+	h.promptAndWaitRuns("wf", "开始工作", 3)
+	h.sendCommand("status", "/devflow status", "已完成 · 2/2")
 }
