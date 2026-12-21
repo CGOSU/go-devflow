@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 3,
+  "workflowMode": "auto",
+  "workflowExecutor": "local",
+  "roleModels": {
+    "architect": {
+      "provider": "openai-codex",
+      "model": "gpt-6.3-astra",
+      "thinkingLevel": "max"
+    },
+    "developer-test": {
+      "provider": "openai-codex",
+      "model": "gpt-6.3-astra",
+      "thinkingLevel": "high"
+    },
+    "docs-commit": {
+      "provider": "openai-codex",
+      "model": "gpt-6.3-astra",
+      "thinkingLevel": "low"
+    }
+  },
+  "modelStrategy": "roles"
+}
