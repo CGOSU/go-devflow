@@ -4,9 +4,29 @@ DevFlow 是 PiG 0.9.5 的 Go 扩展，采用**单主会话职责切角 + 显式�
 
 日常开发无需先初始化项目，所有对话、思考过程、流式正文和原生工具卡片（`read`/`edit`/`write`/`bash`/`codemode`）都在 PiG 主会话中实时可见。
 
-## 快速开始（从源码到使用）
+## 快速开始
 
-### 方式 1：安装到全局 `pig`（推荐，改源码即生效）
+### 新电脑直接安装 `pig`（推荐）
+
+选择匹配系统和 CPU 的 DevFlow 发行包。包内的 `pig` 已内置 DevFlow，无需安装 Go、Node.js、mise 或单独的 PiG，也无需复制源码和 `packages` 配置。
+
+以 Apple Silicon Mac 为例，在下载目录执行：
+
+```sh
+tar -xzf devflow-darwin-arm64.tar.gz
+sh devflow-darwin-arm64/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+pig
+```
+
+已经解压的用户可直接在解压目录运行 `sh install.sh`。首次启动时在 PiG 中输入 `/login` 登录，再输入 `/devflow status` 验证。输入 `/devflow` 可打开面板。
+
+- 默认安装到 `~/.local/bin/pig`。若终端找不到命令或仍启动旧版，执行 `export PATH="$HOME/.local/bin:$PATH"`，并将这行加入 shell 启动文件。用 `type -a pig` 核对顺序。
+- 若要更换安装目录，可在解压目录执行 `PIG_INSTALL_DIR="$HOME/bin" sh install.sh`。安装器不修改 shell 配置。
+- 更新融合版时，解压新版后执行 `sh install.sh --replace`，旧的普通文件会备份在同一目录。符号链接请用原包管理器处理。不要用上游 `pig update` 更新融合包。
+- 如果此前装过源码扩展，可先在原仓库用旧宿主执行 `pig remove .`，避免启动时继续查找旧源码路径。
+
+### 开发者使用已有 PiG 加载源码
 
 准备好 Go 1.27 和 [PiG 0.9.5](https://github.com/Pi-in-Go/PiG/releases/tag/v0.9.5)。先在终端运行 `pig version`，确认第一行是 `pig: 0.9.5`。若有多份 PiG，可用 `type -a pig` 检查启动顺序，或设置 `PIG_BIN` 为指定宿主的绝对路径供 mise 任务使用。
 
@@ -31,9 +51,9 @@ pig
 - 如需卸载：在仓库目录执行 `pig remove .`（或 `mise run uninstall`）；
 - 若仅想临时试用而不写入全局配置，可在仓库目录执行 `mise run dev`。
 
-### 方式 2：构建独立融合发行包（可选）
+### 构建独立融合发行包
 
-融合构建使用与 `go.mod` 中 PiG 主模块版本一致的宿主。
+融合构建使用与 `go.mod` 中 PiG 主模块版本一致的宿主。构建后可本地运行 `dist/devflow`，分发时使用 `dist/devflow-<系统>-<架构>.tar.gz` 和对应的 `.sha256`。构建会在临时目录解压并验证安装流程。
 
 ```sh
 mise run build
