@@ -6,7 +6,7 @@ import (
 
 	"devflow/internal/policy"
 	"devflow/internal/sol"
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 func (c *controller) shouldPreviewTool(ctx sdk.Context, toolName string) bool {

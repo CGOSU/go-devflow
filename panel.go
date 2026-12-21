@@ -11,7 +11,7 @@ import (
 	"devflow/internal/policy"
 	"devflow/internal/roles"
 	"devflow/internal/workflow"
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 type panelItem struct {

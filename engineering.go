@@ -8,7 +8,7 @@ import (
 
 	"devflow/internal/project"
 	"devflow/internal/roles"
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 func inventory(ctx sdk.Context) project.Inventory {

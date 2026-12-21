@@ -10,7 +10,7 @@ import (
 	"devflow/internal/policy"
 	"devflow/internal/roles"
 	"devflow/internal/trace"
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 const maxResearchOutputBytes = 12 << 10
@@ -115,8 +115,14 @@ func (c *controller) executeResearch(ctx sdk.Context, args map[string]any) (any,
 	}()
 
 	expand := false
-	if err := session.Prompt(run, task, sdk.PromptOptions{Source: "extension", ExpandPromptTemplates: &expand}); err != nil {
-		return nil, fmt.Errorf("调研子会话执行失败：%w", err)
+	promptErr := session.Prompt(run, task, sdk.PromptOptions{Source: "extension", ExpandPromptTemplates: &expand})
+	// Even a failed run can have completed billable turns. Read the isolated
+	// session once, without copying its transcript into the main session.
+	if err := recordResearchUsage(ctx, session, provider, modelID); err != nil {
+		ctx.Notify("DevFlow · 未能记录调研子会话用量："+err.Error(), "warning")
+	}
+	if promptErr != nil {
+		return nil, fmt.Errorf("调研子会话执行失败：%w", promptErr)
 	}
 	answer, err := session.GetLastAssistantText()
 	if err != nil {
@@ -134,4 +140,22 @@ func (c *controller) executeResearch(ctx sdk.Context, args map[string]any) (any,
 		out = out[:maxResearchOutputBytes] + "\n...[已截断]"
 	}
 	return "[DevFlow 独立只读调研结论]\n" + out, nil
+}
+
+func recordResearchUsage(ctx sdk.Context, session *sdk.AgentSession, provider, model string) error {
+	stats, err := session.GetSessionStats()
+	if err != nil {
+		return err
+	}
+	t := stats.Tokens
+	if t == (sdk.SessionStatsTokens{}) && stats.Cost == 0 {
+		return nil
+	}
+	return ctx.AppendUsage(sdk.UsageRecord{
+		Kind: "subagent", Provider: provider, Model: model, Note: policy.ToolResearch,
+		Usage: map[string]any{
+			"input": t.Input, "output": t.Output, "cacheRead": t.CacheRead, "cacheWrite": t.CacheWrite,
+			"totalTokens": t.Total, "cost": map[string]any{"total": stats.Cost},
+		},
+	})
 }

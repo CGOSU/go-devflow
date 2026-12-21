@@ -1,6 +1,6 @@
 # DevFlow（PiG Go 精简版）
 
-DevFlow 是 PiG 0.9.0 的 Go 扩展，采用**单主会话职责切角 + 显式扁平工作流 + 首轮大结果预览 + 确定性护栏 + `/devflow fresh` 跨会话交接 + 可选只读调研子代理**架构。
+DevFlow 是 PiG 0.9.5 的 Go 扩展，采用**单主会话职责切角 + 显式扁平工作流 + 首轮大结果预览 + 确定性护栏 + `/devflow fresh` 跨会话交接 + 可选只读调研子代理**架构。
 
 日常开发无需先初始化项目，所有对话、思考过程、流式正文和原生工具卡片（`read`/`edit`/`write`/`bash`/`codemode`）都在 PiG 主会话中实时可见。
 
@@ -8,12 +8,14 @@ DevFlow 是 PiG 0.9.0 的 Go 扩展，采用**单主会话职责切角 + 显式�
 
 ### 方式 1：安装到全局 `pig`（推荐，改源码即生效）
 
-在仓库根目录执行一次安装：
+准备好 Go 1.27 和 [PiG 0.9.5](https://github.com/Pi-in-Go/PiG/releases/tag/v0.9.5)。先在终端运行 `pig version`，确认第一行是 `pig: 0.9.5`。若有多份 PiG，可用 `type -a pig` 检查启动顺序，或设置 `PIG_BIN` 为指定宿主的绝对路径供 mise 任务使用。
+
+在仓库根目录执行一次安装。推荐使用 mise，它会先检查 SDK 引用并试启动扩展，验证成功后才登记源码路径。
 
 ```sh
-pig install .
-# 或使用 mise
 mise run install
+# 未使用 mise 时执行
+sh packaging/install.sh
 ```
 
 之后在**任意项目目录**直接运行 `pig` 即可自动加载 DevFlow，无需传 `-e` 参数：
@@ -23,11 +25,15 @@ cd /path/to/your-project
 pig
 ```
 
-- 修改 DevFlow Go 源码后，在 `pig` 里执行 `/reload`（或重开 `pig`）即可自动重编译生效；
+- 在 PiG 输入框中执行 `/devflow status` 验证加载，输入 `/devflow` 打开面板。无需先初始化。只有 `/devflow` 是顶层斜杠命令。
+- 从 0.9.0 升级时，同时更新宿主与本仓库，退出旧进程并重新启动 `pig`。如果 `pig list` 已显示当前仓库路径，保留原有登记即可。之后只改扩展源码可用 `/reload` 重载。
+- 找不到命令时，先用 `pig list` 核对源码路径，再到仓库根目录执行 `pig install --validate-only .` 查看编译和注册结果。直接执行 `pig install .` 只登记路径。
 - 如需卸载：在仓库目录执行 `pig remove .`（或 `mise run uninstall`）；
 - 若仅想临时试用而不写入全局配置，可在仓库目录执行 `mise run dev`。
 
 ### 方式 2：构建独立融合发行包（可选）
+
+融合构建使用与 `go.mod` 中 PiG 主模块版本一致的宿主。
 
 ```sh
 mise run build
@@ -44,7 +50,7 @@ DevFlow 注册 5 个简洁顶层工具，原生读写和命令工具保持原名
 | `task_workflow` | 管理单一扁平任务队列：`plan`、`replan`、`request-replan`、`complete`、`block`、`status`、`resume`、`retry`、`cancel` |
 | `devflow_obs` | 只读回查当前会话被首轮精简的大段输出（`list` / `search` / `recall`） |
 | `session_handoff` | 准备不超过 32 KiB 的结构化交接包（目标、约束、完成/待办、关键决策、已排除路径），随后由用户执行 `/devflow fresh` 切换新会话 |
-| `devflow_research` | 可选只读调研子代理：通过隔离的 PiG 内存子会话（仅开放 `read`/`grep`/`find`/`ls`）完成重型跨文件调查，只带回精炼结论 |
+| `devflow_research` | 可选只读调研子代理。隔离的 PiG 内存子会话仅开放 `read`/`grep`/`find`/`ls`，只带回精炼结论，并将宿主报告的用量及费用计入主会话统计。首轮预览的节省量单独估算 |
 
 ### 职责边界（统一在 `tool_call` 硬守卫）
 

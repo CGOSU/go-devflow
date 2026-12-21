@@ -12,7 +12,7 @@ import (
 	"devflow/internal/project"
 	"devflow/internal/roles"
 	"devflow/internal/state"
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 type skillReport struct {

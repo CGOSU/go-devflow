@@ -3,7 +3,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 pig_bin=${PIG_BIN:-pig}
-"$pig_bin" version | grep -qx 'pig: 0.9.0' || { echo 'This build requires PiG 0.9.0' >&2; exit 1; }
+pig_module=github.com/Pi-in-Go/PiG
+required=$(go list -mod=readonly -m -f '{{.Version}}' "$pig_module")
+host=$("$pig_bin" version)
+printf '%s\n' "$host" | grep -Fxq "pig: ${required#v}" || {
+    echo "融合构建需要与 go.mod 一致的 PiG $required，请检查 PIG_BIN。" >&2
+    exit 1
+}
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/devflow" dist
@@ -21,7 +27,7 @@ export PIG_CODING_AGENT_DIR="$stage/agent"
 mv "$stage/devflow-bin" dist/devflow
 
 # Bundle upstream notices alongside the native executable.
-pig_src=$(go list -m -f '{{.Dir}}' github.com/MichaelKinsy/PiG)
+pig_src=$(go list -mod=readonly -m -f '{{.Dir}}' "$pig_module")
 bundle="$stage/release"
 mkdir -p "$bundle/PiG/LICENSES"
 cp "$pig_src/LICENSES/"*.txt "$bundle/PiG/LICENSES/"

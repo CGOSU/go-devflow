@@ -1,4 +1,4 @@
-// Package devflow is a streamlined PiG 0.9.0 Go extension providing single-session
+// Package devflow is a streamlined PiG 0.9.5 Go extension providing single-session
 // role switching, a flat task workflow, first-pass observation previews, deterministic
 // guardrails, cross-session handoff (/devflow fresh), and an optional read-only research subagent.
 package devflow
@@ -20,7 +20,7 @@ import (
 	"devflow/internal/sol"
 	"devflow/internal/trace"
 	"devflow/internal/workflow"
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 const help = `DevFlow · /devflow [panel|status|init|fresh|stop|resume|retry|cancel]

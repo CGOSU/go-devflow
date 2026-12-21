@@ -9,7 +9,7 @@ import (
 	"devflow/internal/handoff"
 	"devflow/internal/policy"
 	"devflow/internal/trace"
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 func (c *controller) sessionHandoffTool() sdk.ToolDefinition {

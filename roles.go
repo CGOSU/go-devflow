@@ -12,7 +12,7 @@ import (
 	"devflow/internal/roles"
 	"devflow/internal/trace"
 	"devflow/internal/workflow"
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 type roleEntryData struct {

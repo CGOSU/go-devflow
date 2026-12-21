@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"devflow/internal/catalog"
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 // Only DevFlow's picker and role sessions see the supplement. Never replace

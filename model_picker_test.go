@@ -8,7 +8,7 @@ import (
 
 	"devflow/internal/policy"
 	"devflow/internal/roles"
-	"github.com/MichaelKinsy/PiG/extensions/sdk/tui"
+	"github.com/Pi-in-Go/PiG/extensions/sdk/tui"
 )
 
 func pickerFixture(t *testing.T) *modelPicker {

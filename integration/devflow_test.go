@@ -1,4 +1,4 @@
-// The integration suite runs against a real PiG 0.9.0 binary when PIG_BIN is set.
+// The integration suite runs against a real PiG 0.9.5 binary when PIG_BIN is set.
 // No external model, credentials, or user PiG configuration are used.
 package integration
 
@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -76,7 +75,7 @@ func startMockLLM(t *testing.T, handler func(step int, req mockReq) sseReply) *h
 				"choices": []map[string]any{{"index": 0, "delta": map[string]any{"role": "assistant", "tool_calls": tcs}, "finish_reason": nil}},
 			})
 			fmt.Fprintf(w, "data: %s\n\n", chunk)
-			fmt.Fprint(w, `data: {"id":"mock","object":"chat.completion.chunk","model":"local","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n")
+			fmt.Fprint(w, `data: {"id":"mock","object":"chat.completion.chunk","model":"local","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":40,"completion_tokens":8,"total_tokens":48}}`+"\n\n")
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			return
 		}
@@ -117,7 +116,12 @@ func mustCacheDir(t *testing.T) string {
 	return dir
 }
 
-func startHost(t *testing.T, dir, url string, persistSession bool) *pigHost {
+type hostOptions struct {
+	persistSession bool
+	install        bool
+}
+
+func startHost(t *testing.T, dir, url string, opts hostOptions) *pigHost {
 	t.Helper()
 	bin := os.Getenv("PIG_BIN")
 	if bin == "" {
@@ -140,14 +144,14 @@ func startHost(t *testing.T, dir, url string, persistSession bool) *pigHost {
 
 	args := []string{
 		"--offline", "--agent-dir", agent, "--mode", "rpc",
-		"--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--approve",
-		"-e", extension, "--model", "devflowmock/local",
+		"--no-mcp", "--no-skills", "--no-context-files", "--approve",
+		"--model", "devflowmock/local",
 	}
-	if !persistSession {
+	if !opts.persistSession {
 		args = append(args, "--no-session")
 	}
-	if os.Getenv("DEVFLOW_BUILT") == "1" {
-		args = slices.DeleteFunc(args, func(arg string) bool { return arg == "-e" || arg == extension || arg == "--no-extensions" })
+	if !opts.install && os.Getenv("DEVFLOW_BUILT") != "1" {
+		args = append(args, "--no-extensions", "-e", extension)
 	}
 	modules, err := exec.Command("go", "env", "GOMODCACHE").Output()
 	if err != nil {
@@ -180,6 +184,14 @@ func startHost(t *testing.T, dir, url string, persistSession bool) *pigHost {
 			miseEnv("MISE_CACHE_DIR", filepath.Join(".cache", "mise")),
 			miseEnv("MISE_STATE_DIR", filepath.Join(".local", "state", "mise")),
 		)
+	}
+	if opts.install {
+		install := exec.CommandContext(ctx, "sh", "packaging/install.sh")
+		install.Dir = extension
+		install.Env = append(cmd.Env, "PIG_BIN="+bin)
+		if out, err := install.CombinedOutput(); err != nil {
+			t.Fatalf("install: %v\n%s", err, out)
+		}
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -296,6 +308,14 @@ func lastToolResultText(req mockReq) string {
 	return ""
 }
 
+func TestInstalledCommandInAnotherDirectory(t *testing.T) {
+	if os.Getenv("DEVFLOW_BUILT") == "1" {
+		t.Skip("fused binary already contains DevFlow")
+	}
+	h := startHost(t, t.TempDir(), "http://127.0.0.1:1", hostOptions{install: true})
+	h.sendCommand("installed", "/devflow status", "工作流策略")
+}
+
 func TestSingleSessionRolesAndBoundaries(t *testing.T) {
 	dir := t.TempDir()
 	var results []string
@@ -330,7 +350,7 @@ func TestSingleSessionRolesAndBoundaries(t *testing.T) {
 		}
 	})
 
-	h := startHost(t, dir, srv.URL, false)
+	h := startHost(t, dir, srv.URL, hostOptions{})
 	h.promptAndWaitRuns("p1", "验证角色边界", 1)
 
 	if len(results) < 8 {
@@ -386,7 +406,7 @@ func TestFlatWorkflowAutoDispatchWithTDDFailure(t *testing.T) {
 		}
 	})
 
-	h := startHost(t, dir, srv.URL, false)
+	h := startHost(t, dir, srv.URL, hostOptions{})
 	h.promptAndWaitRuns("wf1", "开始规划和实现", 3)
 	h.sendCommand("st1", "/devflow status", "已完成 · 2/2")
 
@@ -429,7 +449,7 @@ func TestFirstPassPreviewAndObsRecall(t *testing.T) {
 		}
 	})
 
-	h := startHost(t, dir, srv.URL, false)
+	h := startHost(t, dir, srv.URL, hostOptions{})
 	h.promptAndWaitRuns("obs1", "读取 big.log 并查找标记", 1)
 
 	if !strings.Contains(previewSeen, "DevFlow 已精简") || !strings.Contains(previewSeen, "省≈") || !strings.Contains(previewSeen, "tok (-") || archiveID == "" {
@@ -439,6 +459,33 @@ func TestFirstPassPreviewAndObsRecall(t *testing.T) {
 		t.Fatalf("expected devflow_obs search to find marker, got: %s", recallSeen)
 	}
 	h.sendCommand("obs_st", "/devflow status", "省 Token（首轮预览）：已精简 1 次")
+}
+
+func (h *pigHost) sessionTokens() int {
+	h.t.Helper()
+	if err := h.in.Encode(map[string]string{"id": "stats", "type": "get_session_stats"}); err != nil {
+		h.t.Fatal(err)
+	}
+	for h.lines.Scan() {
+		var e struct {
+			ID      string
+			Success bool
+			Data    struct {
+				Tokens struct{ Total int }
+			}
+		}
+		if err := json.Unmarshal(h.lines.Bytes(), &e); err != nil {
+			h.t.Fatal(err)
+		}
+		if e.ID == "stats" {
+			if !e.Success {
+				h.t.Fatal(h.lines.Text())
+			}
+			return e.Data.Tokens.Total
+		}
+	}
+	h.t.Fatal("host exited before returning session stats")
+	return 0
 }
 
 func TestFreshSessionHandoffAndResearchSubagent(t *testing.T) {
@@ -476,10 +523,14 @@ func TestFreshSessionHandoffAndResearchSubagent(t *testing.T) {
 		}
 	})
 
-	h := startHost(t, dir, srv.URL, true)
+	h := startHost(t, dir, srv.URL, hostOptions{persistSession: true})
 	h.promptAndWaitRuns("hr1", "先调研再准备交接", 1)
 	if !strings.Contains(researchResult, "SUBAGENT_SECRET_CLUE_99") {
 		t.Fatalf("expected research subagent conclusion, got: %s", researchResult)
+	}
+	// Four main turns and two research turns, each billed 48 mock tokens.
+	if got, want := h.sessionTokens(), (4+2)*48; got != want {
+		t.Fatalf("session tokens including research = %d, want %d", got, want)
 	}
 	h.sendCommand("fresh1", "/devflow fresh", "已切换到新会话")
 	h.promptAndWaitRuns("hr2", "确认你看到了交接背景", 1)
@@ -521,7 +572,7 @@ func TestSafetyGatesStopContinueAndEditGuard(t *testing.T) {
 		}
 	})
 
-	h := startHost(t, dir, srv.URL, false)
+	h := startHost(t, dir, srv.URL, hostOptions{})
 	h.promptAndWaitRuns("sg1", "切到开发并测试 edit-guard", 1)
 	if !strings.Contains(editGuardErr, "offset/limit") {
 		t.Fatalf("expected edit-guard to reject offset/limit, got: %s", editGuardErr)

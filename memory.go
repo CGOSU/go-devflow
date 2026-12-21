@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"devflow/internal/project"
-	sdk "github.com/MichaelKinsy/PiG/extensions/sdk"
+	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
 func validKnowledgeOrigin(url string) bool {

@@ -1,6 +1,6 @@
 [tasks.install]
-description = "将当前源码安装为全局 PiG 扩展（之后任意目录直接运行 pig）"
-run = '"${PIG_BIN:-pig}" install "$PWD"'
+description = "验证扩展能启动并安装到全局 PiG"
+run = "sh packaging/install.sh"
 
 [tasks.uninstall]
 description = "从全局 PiG 卸载当前源码扩展"
