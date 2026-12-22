@@ -11,6 +11,37 @@ import (
 	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
+func TestStatusProgressLabelOnlyShowsActiveWorkflow(t *testing.T) {
+	c := &controller{}
+	check := func(want string) {
+		t.Helper()
+		if got := c.statusProgressLabel(); got != want {
+			t.Errorf("footer progress = %q, want %q", got, want)
+		}
+	}
+	check("")
+	wf, err := workflow.NewPlan("session", "goal", nil, []workflow.StepInput{
+		{ID: "code", Role: string(roles.Developer), Task: "implement"},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.wf = wf
+	next := wf.Clone()
+	wf.StartNext()
+	check("执行中 1/1")
+	if _, err := wf.CompleteCurrent("code", "done", nil); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	c.wf = next
+	check("待派发 0/1")
+	if err := next.Cancel(); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+}
+
 func TestWorkflowExecutionBoundary(t *testing.T) {
 	wf, err := workflow.NewPlan("session", "goal", nil, []workflow.StepInput{
 		{ID: "code", Role: string(roles.Developer), Task: "implement"},

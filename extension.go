@@ -684,7 +684,7 @@ func (c *controller) statusProgressLabel() string {
 	c.mu.Lock()
 	wf := c.wf
 	c.mu.Unlock()
-	if wf == nil {
+	if !wf.Active() {
 		return ""
 	}
 	return wf.ProgressLabel(" ")
