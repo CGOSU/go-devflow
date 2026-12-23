@@ -44,6 +44,8 @@ type controller struct {
 	wf                  *workflow.State
 	handoffPkg          *handoff.Packet
 	canAutoHandoff      bool
+	canCheckpoint       bool
+	checkpoint          taskCheckpoint
 	autoHandoff         *workflowHandoff
 	transferred         *workflow.State // inactive snapshot from an outgoing branch
 	obs                 *sol.Archive
@@ -64,8 +66,10 @@ type controller struct {
 
 func Extension() *sdk.Extension {
 	e := sdk.New("devflow")
+	host := handoffCapabilities()
 	c := &controller{
-		canAutoHandoff: supportsAutoHandoff(),
+		canAutoHandoff: host.SettledSessionSwitch,
+		canCheckpoint:  host.SettledSessionSwitch && host.WorkflowCheckpoint,
 		runtime:        rand.Text(),
 		obs:            &sol.Archive{},
 		loops:          &guard.LoopTracker{},
@@ -98,7 +102,7 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		reason, _ := ev["reason"].(string)
 		if next := c.restoreSession(ctx, reason); next != nil && canSwitchSession(ctx) {
 			ctx.Notify("DevFlow · 已自动切换新会话，继续工作流。", "info")
-			c.dispatchNextTask(ctx, next)
+			c.dispatchTransferred(ctx, next)
 		} else {
 			c.warnIfIdle(ctx)
 		}
@@ -132,6 +136,7 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		c.wf = nil
 		c.handoffPkg = nil
 		c.autoHandoff = nil
+		c.checkpoint = taskCheckpoint{}
 		c.transferred = nil
 		c.draft = nil
 		c.roleRecoveryPending = false
@@ -189,6 +194,9 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		return nil, nil
 	})
 	e.OnEvent("agent_settled", c.onAgentSettled)
+	if c.canCheckpoint {
+		e.OnEvent("devflow_before_continue", c.beforeContinue)
+	}
 
 	for _, kind := range []string{
 		"turn_start", "message_update", "message_end",
@@ -207,6 +215,14 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 
 func (c *controller) observeActivity(ctx sdk.Context, kind string, ev map[string]any) {
 	switch kind {
+	case "turn_start":
+		// Steering may have arrived after the host offered a checkpoint.
+		// A new model turn invalidates the previous offer and its receipts.
+		c.mu.Lock()
+		if c.autoHandoff != nil && c.autoHandoff.yielded {
+			c.autoHandoff = nil
+		}
+		c.mu.Unlock()
 	case "tool_execution_start":
 		if id, _ := ev["toolCallId"].(string); id != "" {
 			c.mu.Lock()
@@ -220,10 +236,12 @@ func (c *controller) observeActivity(ctx sdk.Context, kind string, ev map[string
 			c.mu.Unlock()
 		}
 	case "message_end":
-		if m, ok := ev["message"].(map[string]any); ok && m["role"] == "assistant" {
-			stop, _ := m["stopReason"].(string)
+		if m, ok := ev["message"].(map[string]any); ok {
 			c.mu.Lock()
-			c.lastAssistantStop = stop
+			if m["role"] == "assistant" {
+				c.lastAssistantStop, _ = m["stopReason"].(string)
+			}
+			c.observeProgressLocked(m)
 			c.mu.Unlock()
 		}
 	}
@@ -454,6 +472,8 @@ func (c *controller) onToolResult(ctx sdk.Context, ev map[string]any) (any, erro
 	if parentID != "" {
 		return nil, nil
 	}
+	callID, _ := ev["toolCallId"].(string)
+	c.recordToolProgress(toolName, callID, input, isError)
 
 	text := extractToolResultText(ev["content"])
 	var modifiedContent []map[string]any
@@ -663,6 +683,8 @@ func (c *controller) statusSummary(ctx sdk.Context) string {
 		lines = append(lines, "跨会话交接：等待本轮正常结束后自动切换")
 	} else if hasHandoff {
 		lines = append(lines, "跨会话交接：已就绪（运行 /devflow fresh 确认并切换新会话）")
+	} else if c.canCheckpoint {
+		lines = append(lines, fmt.Sprintf("工作流自动交接：已启用（上下文 ≥ %d%%、压缩前检查点或工具主动交接）", autoWindowPercent))
 	} else if c.canAutoHandoff {
 		lines = append(lines, fmt.Sprintf("工作流自动交接：已启用（上下文 ≥ %d%% 或工具主动交接）", autoWindowPercent))
 	} else {

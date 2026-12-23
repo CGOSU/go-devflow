@@ -24,7 +24,7 @@ func (c *controller) sessionHandoffTool() sdk.ToolDefinition {
 		Name:          policy.ToolSessionHandoff,
 		Label:         "准备跨会话交接",
 		ExecutionMode: "sequential",
-		Description:   "准备跨会话交接包（不超过 32 KiB）。" + c.handoffInstruction(),
+		Description:   "准备跨会话交接摘要（不超过 32 KiB，工作流快照另计）。" + c.handoffInstruction(),
 		Parameters: sdk.Schema{
 			"type": "object",
 			"properties": map[string]any{
@@ -78,6 +78,8 @@ func (c *controller) executeSessionHandoff(ctx sdk.Context, raw map[string]any) 
 	if err := json.Unmarshal(b, &pkg); err != nil {
 		return nil, err
 	}
+	// Only the controller can supply the snapshot, never arbitrary tool input.
+	pkg.Workflow = nil
 	sid, _ := ctx.GetSessionID()
 
 	c.mu.Lock()
@@ -170,7 +172,7 @@ func (c *controller) runFreshHandoff(ctx sdk.Context) error {
 		}
 	}
 
-	opts := handoffOptions(ctx, pkg, false)
+	opts := handoffOptions(ctx, pkg, false, taskCheckpoint{})
 	opts["withSession"] = sdk.WithSessionFunc(func(next sdk.ReplacedSessionContext) error {
 		next.Notify("DevFlow · 已切换到新会话并载入交接背景。", "info")
 		return nil
@@ -188,7 +190,7 @@ func (c *controller) runFreshHandoff(ctx sdk.Context) error {
 	return nil
 }
 
-func handoffOptions(ctx sdk.Context, pkg *handoff.Packet, automatic bool) map[string]any {
+func handoffOptions(ctx sdk.Context, pkg *handoff.Packet, automatic bool, checkpoint taskCheckpoint) map[string]any {
 	opts := map[string]any{}
 	if file, err := ctx.GetSessionFile(); err == nil && file != nil && *file != "" {
 		opts["parentSession"] = *file
@@ -197,6 +199,9 @@ func handoffOptions(ctx sdk.Context, pkg *handoff.Packet, automatic bool) map[st
 	entryType := entryWorkflow
 	if automatic {
 		seedText = pkg.RenderWorkflowSeed()
+		if checkpoint.TaskID != "" {
+			seedText += checkpoint.render()
+		}
 		entryType = entryAutoWorkflow
 	} else {
 		seedText = pkg.RenderSeedPrompt()
@@ -211,6 +216,11 @@ func handoffOptions(ctx sdk.Context, pkg *handoff.Packet, automatic bool) map[st
 			return err
 		}
 		if carriedWF != nil {
+			if checkpoint.TaskID != "" {
+				if _, err := sm.AppendCustomEntry(entryCheckpoint, checkpoint); err != nil {
+					return err
+				}
+			}
 			carriedWF.SessionID = "" // Will bind to the new session on restore
 			if _, err := sm.AppendCustomEntry(entryType, carriedWF); err != nil {
 				return err

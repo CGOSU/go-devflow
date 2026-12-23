@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"time"
 
 	"devflow/internal/handoff"
 	"devflow/internal/workflow"
@@ -19,23 +18,32 @@ const (
 	entryTransferred  = "devflow.workflow.transferred.v2"
 )
 
-// Only a live completion or a fresh session_handoff can request a switch.
-// A restored handoff packet never grants permission to replace a session.
+// Only live events and explicit dispatch commands can request a switch.
+// Restoring a handoff packet never grants permission to replace a session.
 type workflowHandoff struct {
-	wf      *workflow.State
-	packet  *handoff.Packet
-	token   string
-	claimed bool
-	compact bool
+	wf         *workflow.State
+	packet     *handoff.Packet
+	token      string
+	claimed    bool
+	compact    bool
+	yielded    bool // the host ended this turn before its compaction check
+	direct     bool // retry/resume already has a command context
+	checkpoint taskCheckpoint
 }
 
 // Stock PiG 0.9.5 either routes the deferred command to the model (TUI)
 // or cancels setup when closing the outgoing session (RPC).
-func supportsAutoHandoff() bool {
-	var info struct {
-		SettledSessionSwitch bool `json:"settledSessionSwitch"`
+type handoffHost struct {
+	SettledSessionSwitch bool `json:"settledSessionSwitch"`
+	WorkflowCheckpoint   bool `json:"workflowCheckpoint"`
+}
+
+func handoffCapabilities() handoffHost {
+	var info handoffHost
+	if json.Unmarshal([]byte(os.Getenv("PIG_EXT_HOST_INFO")), &info) != nil {
+		return handoffHost{}
 	}
-	return json.Unmarshal([]byte(os.Getenv("PIG_EXT_HOST_INFO")), &info) == nil && info.SettledSessionSwitch
+	return info
 }
 
 func (c *controller) prepareAutoHandoff(wf *workflow.State, pkg *handoff.Packet) bool {
@@ -50,9 +58,17 @@ func (c *controller) prepareAutoHandoff(wf *workflow.State, pkg *handoff.Packet)
 }
 
 func (c *controller) readyToTransferLocked(h *workflowHandoff) bool {
-	return h != nil && c.autoHandoff == h && c.wf == h.wf && !c.agentActive && len(c.activeTools) == 0 &&
-		!c.userStopRequested && c.roleRecoveryPending == h.compact &&
-		c.lastAssistantStop == "stop" && h.wf.NextReadyTask() != nil && !h.wf.HasUnknownOutcome()
+	if h == nil || c.autoHandoff != h || c.wf != h.wf || c.agentActive || len(c.activeTools) > 0 ||
+		c.userStopRequested || c.roleRecoveryPending != h.compact || h.wf.HasUnknownOutcome() {
+		return false
+	}
+	if !h.direct && c.lastAssistantStop != "stop" && !(h.yielded && c.lastAssistantStop == "toolUse") {
+		return false
+	}
+	if h.checkpoint.TaskID != "" {
+		return h.yielded && h.checkpoint.matches(h.wf) && c.activeRole == h.wf.CurrentTask().Role
+	}
+	return h.wf.NextReadyTask() != nil
 }
 
 func (c *controller) takeAutoHandoff(token string) *workflowHandoff {
@@ -80,6 +96,65 @@ func canSwitchSession(ctx sdk.Context) bool {
 	return err == nil && !pending
 }
 
+func highContextUsage(ctx sdk.Context) bool {
+	usage, err := ctx.GetContextUsage()
+	if err != nil || usage == nil {
+		return false
+	}
+	if usage.Percent != nil && *usage.Percent >= autoWindowPercent {
+		return true
+	}
+	if usage.Tokens == nil || usage.ContextWindow <= 0 {
+		return false
+	}
+	// A command dispatched on a resumed session has no preceding live
+	// checkpoint. Match PiG 0.9.5's per-model reserve before prompting.
+	settings, err := ctx.GetSettings()
+	if err != nil {
+		return false
+	}
+	compaction, _ := settings["compaction"].(map[string]any)
+	model := ""
+	if info, err := ctx.GetModelInfo(); err == nil && info != nil {
+		model = info.Provider + "/" + info.ID
+	}
+	return thresholdDue(*usage.Tokens, usage.ContextWindow, compaction, model)
+}
+
+func thresholdDue(tokens, window int, cfg map[string]any, model string) bool {
+	settings := sdk.DefaultCompactionSettings
+	if enabled, ok := cfg["enabled"].(bool); ok {
+		settings.Enabled = enabled
+	}
+	if n := number(cfg["reserveTokens"]); n != nil {
+		settings.ReserveTokens = int(*n)
+	}
+	overrides, _ := cfg["modelOverrides"].(map[string]any)
+	custom, _ := overrides[model].(map[string]any)
+	if n := number(custom["reserveTokens"]); n != nil {
+		settings.ReserveTokens = int(*n)
+	}
+	return sdk.ShouldCompact(tokens, window, settings)
+}
+
+// Retry/resume have already been authorized by the user. They do not pass
+// through agent_settled, and can replace the session directly before dispatch.
+func (c *controller) dispatchFromCommand(ctx sdk.Context, wf *workflow.State) {
+	if c.canAutoHandoff && wf.NextReadyTask() != nil && highContextUsage(ctx) && canSwitchSession(ctx) {
+		c.mu.Lock()
+		h := &workflowHandoff{wf: wf, token: rand.Text(), direct: true, compact: c.roleRecoveryPending}
+		if !c.userStopRequested && !c.agentActive && len(c.activeTools) == 0 && c.wf == wf && !wf.HasUnknownOutcome() {
+			c.autoHandoff = h
+			c.mu.Unlock()
+			c.runAutoHandoff(ctx, h.token, true)
+			return
+		}
+		c.mu.Unlock()
+		return
+	}
+	c.dispatchNextTask(ctx, wf)
+}
+
 // PiG permits NewSession only on command contexts. Ask the host to run a
 // single-use command after agent_settled returns, before starting the next task.
 func (c *controller) queueAutoHandoff(ctx sdk.Context, wf *workflow.State, compact bool) bool {
@@ -97,11 +172,8 @@ func (c *controller) queueAutoHandoff(ctx sdk.Context, wf *workflow.State, compa
 	explicit := h.packet != nil
 	c.mu.Unlock()
 
-	if !explicit && !compact {
-		usage, err := ctx.GetContextUsage()
-		if err != nil || usage == nil || usage.Percent == nil || *usage.Percent < autoWindowPercent {
-			return false
-		}
+	if !explicit && !compact && !highContextUsage(ctx) {
+		return false
 	}
 	if !canSwitchSession(ctx) {
 		return false
@@ -132,7 +204,7 @@ func (c *controller) runAutoHandoff(ctx sdk.Context, token string, command bool)
 	}
 	keepSession := func(reason string) {
 		ctx.Notify("DevFlow · "+reason+"，在原会话继续工作流。", "warning")
-		c.dispatchNextTask(ctx, h.wf)
+		c.dispatchTransferred(ctx, h.wf)
 	}
 	if !command {
 		keepSession("宿主未能派发自动交接命令")
@@ -140,16 +212,19 @@ func (c *controller) runAutoHandoff(ctx sdk.Context, token string, command bool)
 	}
 	pkg := h.packet
 	if pkg == nil {
-		pkg = &handoff.Packet{
-			Version: 2, SourceSessionID: sid, CreatedAt: time.Now().UnixMilli(),
-			Goal: h.wf.Summary, Workflow: h.wf, NextStep: h.wf.NextReadyTask().ID,
-		}
+		pkg = handoff.NewWorkflowPacket(h.wf)
 		if err := pkg.Validate(); err != nil {
 			keepSession(err.Error())
 			return
 		}
 	}
-	opts := handoffOptions(ctx, pkg, true)
+	opts := handoffOptions(ctx, pkg, true, h.checkpoint)
+	if h.checkpoint.TaskID != "" {
+		if err := ctx.AppendEntry(entryCheckpoint, h.checkpoint); err != nil {
+			keepSession("无法保存执行中检查点")
+			return
+		}
+	}
 	// Retire the old branch before switching. Returning to it must not
 	// dispatch a second copy of the queue now owned by the new session.
 	if err := ctx.AppendEntry(entryTransferred, h.wf.WorkflowID); err != nil {
@@ -191,16 +266,17 @@ func (c *controller) recoverHandoff(ctx sdk.Context, id string) error {
 	}
 	c.mu.Lock()
 	wf := c.transferred
+	resumable := c.checkpoint.matches(wf)
 	blocked := c.userStopRequested || c.agentActive || len(c.activeTools) != 0 || c.wf != nil
 	c.mu.Unlock()
 	sid, err := ctx.GetSessionID()
 	if blocked || err != nil || sid == "" || wf == nil || wf.SessionID != sid || wf.WorkflowID != id ||
-		wf.NextReadyTask() == nil || wf.HasUnknownOutcome() {
+		(wf.NextReadyTask() == nil && !resumable) || wf.HasUnknownOutcome() {
 		return errors.New("没有可恢复的转出队列，请用 /devflow status 核对会话、工作流编号和停止状态")
 	}
 	if err := c.persistWorkflow(ctx, wf); err != nil {
 		return err
 	}
-	c.dispatchNextTask(ctx, wf)
+	c.dispatchTransferred(ctx, wf)
 	return nil
 }

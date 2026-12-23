@@ -20,12 +20,24 @@ func TestFusedTUIAutoHandoff(t *testing.T) {
 	if err != nil {
 		t.Skip("expect is required to drive a pseudo-terminal")
 	}
-	dir := t.TempDir()
-	agent := filepath.Join(dir, "agent")
-	setAgentSettings(t, dir, `{"compaction":{"enabled":false}}`)
-	srv := startAutoHandoffLLM(t, handoffCase{promptTokens: 30000, wantNew: true})
-	setMockModel(t, agent, srv.URL)
+	t.Run("between-tasks", func(t *testing.T) {
+		dir := t.TempDir()
+		setAgentSettings(t, dir, `{"compaction":{"enabled":false}}`)
+		srv := startAutoHandoffLLM(t, handoffCase{promptTokens: 30000, wantNew: true})
+		runTUIHandoff(t, bin, expect, dir, srv.URL)
+	})
+	t.Run("mid-task", func(t *testing.T) {
+		dir := t.TempDir()
+		setAgentSettings(t, dir, `{"compaction":{"enabled":true,"keepRecentTokens":512,"reserveTokens":4096}}`)
+		srv := startCheckpointLLM(t, 31000)
+		runTUIHandoff(t, bin, expect, dir, srv.URL)
+	})
+}
 
+func runTUIHandoff(t *testing.T, bin, expect, dir, url string) {
+	t.Helper()
+	agent := filepath.Join(dir, "agent")
+	setMockModel(t, agent, url)
 	// No user input between the initial prompt and the last model response.
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()

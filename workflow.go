@@ -292,6 +292,7 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 		if err := c.persistWorkflow(ctx, wf); err != nil {
 			return nil, err
 		}
+		c.prepareAutoHandoff(wf, nil)
 		return workflowResult("工作流已恢复。", wf), nil
 
 	case "retry":
@@ -305,6 +306,7 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 		if err := c.persistWorkflow(ctx, wf); err != nil {
 			return nil, err
 		}
+		c.prepareAutoHandoff(wf, nil)
 		return workflowResult("任务已重新排队。", wf), nil
 
 	default:
@@ -324,6 +326,7 @@ func (c *controller) onAgentSettled(ctx sdk.Context, ev map[string]any) (any, er
 	canResume := c.takeCompactDispatchLocked(aborted)
 	recovery := c.roleRecoveryPending && !canResume
 	expected := c.wf
+	yielded := c.autoHandoff != nil && c.autoHandoff.wf == expected && c.autoHandoff.yielded
 	wf := c.wf.Clone()
 	replanSent := c.replanDispatched
 	c.mu.Unlock()
@@ -361,11 +364,11 @@ func (c *controller) onAgentSettled(ctx sdk.Context, ev map[string]any) (any, er
 		return nil, nil
 	}
 
+	if (lastStop == "stop" || yielded) && c.queueAutoHandoff(ctx, expected, canResume) {
+		return nil, nil
+	}
 	// Auto-dispatch next ready task in the flat queue
 	if wf.NextReadyTask() != nil {
-		if lastStop == "stop" && c.queueAutoHandoff(ctx, expected, canResume) {
-			return nil, nil
-		}
 		c.dispatchNextTask(ctx, expected)
 	} else {
 		c.warnIfIdle(ctx)
@@ -374,20 +377,34 @@ func (c *controller) onAgentSettled(ctx sdk.Context, ev map[string]any) (any, er
 }
 
 func (c *controller) dispatchNextTask(ctx sdk.Context, expected *workflow.State) {
+	c.dispatchTask(ctx, expected, false)
+}
+
+func (c *controller) dispatchTransferred(ctx sdk.Context, expected *workflow.State) {
+	c.dispatchTask(ctx, expected, expected.CurrentTaskID != "")
+}
+
+func (c *controller) dispatchTask(ctx sdk.Context, expected *workflow.State, continuing bool) {
 	c.mu.Lock()
-	if c.userStopRequested || c.wf != expected || c.wf.HasUnknownOutcome() {
+	if c.userStopRequested || c.wf != expected || c.wf.HasUnknownOutcome() ||
+		(continuing && !c.checkpoint.matches(expected)) {
 		c.mu.Unlock()
 		return
 	}
 	wf := c.wf.Clone()
+	checkpoint := c.checkpoint
 	c.mu.Unlock()
-	if wf == nil || wf.Status != workflow.StatusRunning || wf.CurrentTaskID != "" {
+	if wf == nil || wf.Status != workflow.StatusRunning {
 		return
 	}
-	task, ok := wf.StartNext()
-	if !ok {
-		c.warnIfIdle(ctx)
-		return
+	task := wf.CurrentTask()
+	if !continuing {
+		var ok bool
+		task, ok = wf.StartNext()
+		if !ok {
+			c.warnIfIdle(ctx)
+			return
+		}
 	}
 	if _, err := c.switchRole(ctx, task.Role, task.Task); err != nil {
 		_ = wf.BlockCurrent(task.ID, "切换角色失败："+err.Error(), false)
@@ -400,6 +417,15 @@ func (c *controller) dispatchNextTask(ctx sdk.Context, expected *workflow.State)
 		return
 	}
 	prompt := formatTaskDispatchPrompt(wf, task)
+	if continuing {
+		prompt = fmt.Sprintf("【继续执行 %s】沿用第 %d 次尝试。先根据执行中检查点核对已有文件、工作区差异和操作结果，从未完成的步骤继续。不要重复执行已产生副作用的操作，无法确认时应如实报告阻塞和结果未知。\n", task.ID, task.Attempt) + prompt
+		if wf.PendingRevision != "" {
+			prompt += "\n完成此任务后还有待处理的重规划方向：" + wf.PendingRevision
+		}
+		if checkpoint.Recent == "" {
+			prompt += "\n没有近期操作记录，请先核实工作目录中的现状。"
+		}
+	}
 	trigger := true
 	if err := ctx.SendMessage("devflow.task", prompt, false, sdk.SendMessageOptions{TriggerTurn: &trigger}); err != nil {
 		wf = wf.Clone()
@@ -503,7 +529,7 @@ func (c *controller) resumeCommand(ctx sdk.Context) error {
 			ctx.Notify("DevFlow · "+hint, "info")
 		}
 	} else {
-		c.dispatchNextTask(ctx, wf)
+		c.dispatchFromCommand(ctx, wf)
 	}
 	return nil
 }
@@ -522,7 +548,7 @@ func (c *controller) retryCommand(ctx sdk.Context, taskID string, confirmUnknown
 	if err := c.persistWorkflow(ctx, wf); err != nil {
 		return err
 	}
-	c.dispatchNextTask(ctx, wf)
+	c.dispatchFromCommand(ctx, wf)
 	return nil
 }
 

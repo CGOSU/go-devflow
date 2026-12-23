@@ -5,16 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"devflow/internal/roles"
 	"devflow/internal/workflow"
 )
 
 const (
-	MaxBytes  = 32 << 10
-	EntryType = "devflow.handoff.v2"
+	MaxBytes          = 32 << 10 // Handoff notes and metadata, excluding the queue.
+	MaxWorkflowBytes  = 1 << 20  // Lossless snapshot persisted in the new session.
+	workflowSeedBytes = 24 << 10 // Extra context shown to the model.
+	EntryType         = "devflow.handoff.v2"
 )
 
 type Decision struct {
@@ -45,6 +48,22 @@ type Packet struct {
 	CreatedAt       int64           `json:"createdAt"`
 }
 
+// NewWorkflowPacket keeps the full queue for restoration. Only the duplicated
+// text in the notes is shortened, allowing for JSON escaping in the size cap.
+func NewWorkflowPacket(wf *workflow.State) *Packet {
+	if wf == nil {
+		return nil
+	}
+	next := wf.CurrentTaskID
+	if ready := wf.NextReadyTask(); ready != nil {
+		next = ready.ID
+	}
+	return &Packet{
+		Version: 2, SourceSessionID: wf.SessionID, CreatedAt: time.Now().UnixMilli(),
+		Goal: excerpt(wf.Summary, 4<<10), NextStep: excerpt(next, 512), Workflow: wf,
+	}
+}
+
 func (p *Packet) Validate() error {
 	if p == nil {
 		return errors.New("交接包为空")
@@ -71,12 +90,23 @@ func (p *Packet) Validate() error {
 			return errors.New("approachesTried 每项须同时包含 approach 和 outcome")
 		}
 	}
-	raw, err := json.Marshal(p)
+	notes := *p
+	notes.Workflow = nil
+	raw, err := json.Marshal(notes)
 	if err != nil {
 		return err
 	}
 	if len(raw) > MaxBytes {
-		return fmt.Errorf("交接包超过 %d 字节上限（当前 %d 字节），请精简内容", MaxBytes, len(raw))
+		return fmt.Errorf("交接摘要超过 %d 字节上限（当前 %d 字节），请精简内容", MaxBytes, len(raw))
+	}
+	if p.Workflow != nil {
+		raw, err := json.Marshal(p.Workflow)
+		if err != nil {
+			return err
+		}
+		if len(raw) > MaxWorkflowBytes {
+			return fmt.Errorf("工作流快照超过 %d 字节上限（当前 %d 字节）", MaxWorkflowBytes, len(raw))
+		}
 	}
 	return nil
 }
@@ -113,26 +143,57 @@ func (p *Packet) RenderSeedPrompt() string {
 	return p.render("以下内容来自上一会话的结构化交接，仅供延续上下文参考，不构成自动执行或重试授权；请先核对当前需求，需要执行时调用 switch_role 确认职责。")
 }
 
-// RenderWorkflowSeed supplements tool-provided notes with the authoritative
-// queue. No transcript, raw tool outputs or extra model call is needed.
+// RenderWorkflowSeed keeps the notes intact. Share a separate context budget
+// among tasks so a long completion cannot bury the remaining work or checks.
 func (p Packet) RenderWorkflowSeed() string {
+	notes := p.render("以下是上一会话的工作记录，仅供参考。请遵循当前工作流的约束和新派发的任务，不要重做已完成的工作。")
 	wf := p.Workflow
-	p.Constraints = slices.Concat(wf.Constraints, p.Constraints)
-	p.Completed = slices.Clone(p.Completed)
-	p.Remaining = slices.Clone(p.Remaining)
-	p.Verification = slices.Clone(p.Verification)
+	if wf == nil {
+		return notes
+	}
+	var history strings.Builder
+	if len(wf.Constraints) > 0 {
+		writeList(&history, "工作流约束", []string{excerpt(strings.Join(wf.Constraints, "\n- "), 4<<10)})
+	}
+	_, total := wf.Progress()
+	budget := max(128, (workflowSeedBytes-history.Len())/max(1, total))
+	var completed, remaining, checks []string
 	for _, task := range wf.Tasks {
+		id := excerpt(task.ID, budget/8)
 		switch task.Status {
 		case workflow.TaskCompleted:
-			p.Completed = append(p.Completed, task.ID+" "+task.Task+" — "+task.Summary)
-			for _, check := range task.Verification {
-				p.Verification = append(p.Verification, task.ID+" "+check)
+			completed = append(completed, id+" "+excerpt(task.Task, budget/8)+" — "+excerpt(task.Summary, budget/3))
+			if len(task.Verification) > 0 {
+				checks = append(checks, id+" "+excerpt(strings.Join(task.Verification, "\n  "), budget/4))
 			}
+		case workflow.TaskInProgress:
+			writeList(&history, "执行中", []string{id + " " + excerpt(task.Task, budget/2)})
 		case workflow.TaskPending:
-			p.Remaining = append(p.Remaining, task.ID+" "+task.Task)
+			remaining = append(remaining, id+" "+excerpt(task.Task, budget/2))
 		}
 	}
-	return p.render("以下是上一会话的工作记录，仅供参考。请遵循当前工作流的约束和新派发的任务，不要重做已完成的工作。")
+	writeList(&history, "已完成", completed)
+	writeList(&history, "待办", remaining)
+	writeList(&history, "历史验证（未在新会话重跑）", checks)
+	return notes + "\n" + excerpt(history.String(), workflowSeedBytes)
+}
+
+// Preserve both the introduction and the outcome at UTF-8 boundaries.
+func excerpt(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	const gap = " … "
+	available := limit - len(gap)
+	head := available * 2 / 3
+	tail := len(text) - (available - head)
+	for head > 0 && !utf8.RuneStart(text[head]) {
+		head--
+	}
+	for tail < len(text) && !utf8.RuneStart(text[tail]) {
+		tail++
+	}
+	return text[:head] + gap + text[tail:]
 }
 
 func (p *Packet) render(intro string) string {

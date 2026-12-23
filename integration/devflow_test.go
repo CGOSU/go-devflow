@@ -17,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"devflow/internal/workflow"
 )
 
 type mockReq struct {
@@ -58,6 +60,10 @@ func startMockLLM(t *testing.T, handler func(step int, req mockReq) sseReply) *h
 
 		reply := handler(n, req)
 		w.Header().Set("Content-Type", "text/event-stream")
+		tokens := reply.PromptTokens
+		if tokens == 0 {
+			tokens = 40
+		}
 		if len(reply.ToolCalls) > 0 {
 			var tcs []map[string]any
 			for i, tc := range reply.ToolCalls {
@@ -76,7 +82,7 @@ func startMockLLM(t *testing.T, handler func(step int, req mockReq) sseReply) *h
 				"choices": []map[string]any{{"index": 0, "delta": map[string]any{"role": "assistant", "tool_calls": tcs}, "finish_reason": nil}},
 			})
 			fmt.Fprintf(w, "data: %s\n\n", chunk)
-			fmt.Fprint(w, `data: {"id":"mock","object":"chat.completion.chunk","model":"local","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":40,"completion_tokens":8,"total_tokens":48}}`+"\n\n")
+			fmt.Fprintf(w, `data: {"id":"mock","object":"chat.completion.chunk","model":"local","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":%d,"completion_tokens":8,"total_tokens":%d}}`+"\n\n", tokens, tokens+8)
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			return
 		}
@@ -89,10 +95,6 @@ func startMockLLM(t *testing.T, handler func(step int, req mockReq) sseReply) *h
 			"choices": []map[string]any{{"index": 0, "delta": map[string]any{"role": "assistant", "content": text}, "finish_reason": nil}},
 		})
 		fmt.Fprintf(w, "data: %s\n\n", chunk)
-		tokens := reply.PromptTokens
-		if tokens == 0 {
-			tokens = 40
-		}
 		fmt.Fprintf(w, `data: {"id":"mock","object":"chat.completion.chunk","model":"local","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":%d,"completion_tokens":8,"total_tokens":%d}}`+"\n\n", tokens, tokens+8)
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
@@ -704,13 +706,32 @@ func setAgentSettings(t *testing.T, dir, settings string) {
 	}
 }
 
-func checkHandoffSession(t *testing.T, before, after sessionStats) {
+func autoHandoffHost() bool {
+	return os.Getenv("DEVFLOW_BUILT") == "1" || os.Getenv("DEVFLOW_PATCHED") == "1"
+}
+
+func checkHandoffSession(t *testing.T, before, after sessionStats) (received, completed workflow.State) {
 	t.Helper()
+	if before.SessionID == "" || after.SessionID == "" || before.SessionID == after.SessionID {
+		t.Fatalf("expected a new session, got %q → %q", before.SessionID, after.SessionID)
+	}
+	source, err := os.ReadFile(before.SessionFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range bytes.Lines(source) {
+		var entry struct{ Type string }
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry.Type == "compaction" {
+			t.Fatal("PiG compacted the outgoing session before handoff")
+		}
+	}
 	log, err := os.ReadFile(after.SessionFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var boundID, status string
 	for line := range bytes.Lines(log) {
 		var entry struct {
 			Type, ParentSession, CustomType string
@@ -722,30 +743,43 @@ func checkHandoffSession(t *testing.T, before, after sessionStats) {
 		if entry.Type == "session" && entry.ParentSession != before.SessionFile {
 			t.Errorf("parent session = %q, want %q", entry.ParentSession, before.SessionFile)
 		}
-		if entry.CustomType == "devflow.workflow.v2" {
-			var wf struct{ SessionID, Status string }
+		switch entry.CustomType {
+		case "devflow.workflow.received.v2":
+			if err := json.Unmarshal(entry.Data, &received); err != nil {
+				t.Fatal(err)
+			}
+		case "devflow.workflow.v2":
+			var wf workflow.State
 			if err := json.Unmarshal(entry.Data, &wf); err != nil {
 				t.Fatal(err)
 			}
-			boundID, status = wf.SessionID, wf.Status
+			completed = wf
 		}
 	}
-	if boundID != after.SessionID || status != "completed" {
-		t.Errorf("last persisted workflow has session %q and status %q, want %q completed", boundID, status, after.SessionID)
+	if received.WorkflowID == "" || completed.WorkflowID != received.WorkflowID {
+		t.Fatalf("workflow lost on handoff: %q → %q", received.WorkflowID, completed.WorkflowID)
 	}
+	if completed.SessionID != after.SessionID || completed.Status != workflow.StatusCompleted {
+		t.Errorf("last persisted workflow has session %q and status %q, want %q completed", completed.SessionID, completed.Status, after.SessionID)
+	}
+	return received, completed
 }
 
 type handoffCase struct {
 	name         string
 	promptTokens int
 	tool         bool
-	oversize     bool
+	large        bool
+	atComplete   bool
 	wantNew      bool
 }
 
 func startAutoHandoffLLM(t *testing.T, tt handoffCase) *httptest.Server {
 	t.Helper()
 	return startMockLLM(t, func(step int, req mockReq) sseReply {
+		if tt.atComplete && tt.wantNew && step >= 5 {
+			step++ // No final assistant message is needed after the tool result.
+		}
 		if tt.tool && step >= 5 {
 			if step == 5 {
 				return tc("handoff", "session_handoff", `{"goal":"交付查询接口","decisions":[{"statement":"采用游标分页","status":"confirmed"}]}`)
@@ -764,10 +798,14 @@ func startAutoHandoffLLM(t *testing.T, tt handoffCase) *httptest.Server {
 				t.Error("expected T1 to be dispatched after planning")
 			}
 			summary := "已实现分页查询"
-			if tt.oversize {
-				summary += strings.Repeat("x", 32<<10)
+			if tt.large {
+				summary += strings.Repeat("x", 48<<10)
 			}
-			return tc("a4", "task_workflow", fmt.Sprintf(`{"action":"complete","taskId":"T1","completionSummary":%q,"verification":["QUERY_TEST_PASS"]}`, summary))
+			done := tc("a4", "task_workflow", fmt.Sprintf(`{"action":"complete","taskId":"T1","completionSummary":%q,"verification":["QUERY_TEST_PASS"]}`, summary))
+			if tt.atComplete {
+				done.PromptTokens = tt.promptTokens
+			}
+			return done
 		case 5:
 			return sseReply{Text: "开发完成", PromptTokens: tt.promptTokens}
 		case 6:
@@ -802,12 +840,13 @@ func startAutoHandoffLLM(t *testing.T, tt handoffCase) *httptest.Server {
 
 func TestWorkflowAutoHandoff(t *testing.T) {
 	// The unmodified 0.9.5 host must keep dispatching in the same session.
-	patched := os.Getenv("DEVFLOW_BUILT") == "1" || os.Getenv("DEVFLOW_PATCHED") == "1"
+	patched := autoHandoffHost()
 	for _, tt := range []handoffCase{
 		{name: "high", promptTokens: 30000, wantNew: patched},
 		{name: "low", promptTokens: 1000},
 		{name: "tool", promptTokens: 1000, tool: true, wantNew: patched},
-		{name: "oversize", promptTokens: 30000, oversize: true},
+		{name: "large-workflow", promptTokens: 30000, large: true, wantNew: patched},
+		{name: "complete-tool", promptTokens: 30000, atComplete: true, wantNew: patched},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -828,14 +867,17 @@ func TestWorkflowAutoHandoff(t *testing.T) {
 					t.Fatalf("reopened session = %q, want %q", got, before.SessionID)
 				}
 				h.sendCommand("old-status", "/devflow status", "无活动任务队列")
-				checkHandoffSession(t, before, after)
+				_, completed := checkHandoffSession(t, before, after)
+				if tt.large && (len(completed.Tasks) != 2 || completed.Tasks[0].Summary != "已实现分页查询"+strings.Repeat("x", 48<<10)) {
+					t.Fatal("handoff truncated the persisted workflow")
+				}
 			}
 		})
 	}
 }
 
 func TestRepeatedWorkflowHandoffs(t *testing.T) {
-	if os.Getenv("DEVFLOW_BUILT") != "1" && os.Getenv("DEVFLOW_PATCHED") != "1" {
+	if !autoHandoffHost() {
 		t.Skip("requires a host supporting automatic session replacement")
 	}
 	dir := t.TempDir()
@@ -907,9 +949,13 @@ func TestInterruptedTransferRecovery(t *testing.T) {
 }
 
 func TestThresholdBetweenTasks(t *testing.T) {
+	patched := autoHandoffHost()
 	dir := t.TempDir()
 	setAgentSettings(t, dir, `{"compaction":{"enabled":true,"keepRecentTokens":512,"reserveTokens":10000}}`)
 	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
+		if patched && step >= 6 {
+			step++ // DevFlow should switch before PiG's summarization request.
+		}
 		switch step {
 		case 1:
 			return tc("s1", "switch_role", `{"role":"architect"}`)
@@ -928,7 +974,7 @@ func TestThresholdBetweenTasks(t *testing.T) {
 			return sseReply{Text: "开发已完成，等待派发文档任务。"}
 		case 7:
 			if b, _ := json.Marshal(req.Messages); !strings.Contains(string(b), "任务派发 · T2") {
-				t.Error("expected T2 to be dispatched immediately after compaction")
+				t.Error("expected T2 to be dispatched after T1")
 			}
 			return tc("s7", "task_workflow", `{"action":"complete","taskId":"T2","completionSummary":"文档已完成"}`)
 		default:
@@ -939,9 +985,7 @@ func TestThresholdBetweenTasks(t *testing.T) {
 	before := h.sessionStats()
 	h.promptAndWaitRuns("wf", "开始工作", 3)
 	h.sendCommand("status", "/devflow status", "已完成 · 2/2")
-	if os.Getenv("DEVFLOW_BUILT") == "1" {
-		if after := h.sessionStats(); after.SessionID == before.SessionID {
-			t.Fatal("threshold compaction at a completed task should transfer the queue")
-		}
+	if patched {
+		checkHandoffSession(t, before, h.sessionStats())
 	}
 }

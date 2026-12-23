@@ -183,6 +183,7 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) *workflow.St
 	c.lastIdleHint = ""
 	c.agentActive = false
 	c.lastAssistantStop = ""
+	c.checkpoint = taskCheckpoint{}
 	c.wf = nil
 	c.handoffPkg = nil
 	c.autoHandoff = nil
@@ -208,6 +209,7 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) *workflow.St
 		hasRecoveryEntry bool
 		restoredHandoff  *handoff.Packet
 		incoming         bool
+		checkpoint       taskCheckpoint
 	)
 
 	for _, e := range entries {
@@ -227,6 +229,11 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) *workflow.St
 			if json.Unmarshal(e.Data, &d) == nil {
 				hasRecoveryEntry = true
 				restoredRecovery = d.Status == "pending"
+			}
+		case entryCheckpoint:
+			var p taskCheckpoint
+			if json.Unmarshal(e.Data, &p) == nil {
+				checkpoint = p
 			}
 		case entryTransferred:
 			var id string
@@ -258,7 +265,9 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) *workflow.St
 
 	// Safety Gate 3: if a workflow had an in-progress task when the session closed/crashed,
 	// mark it outcomeUnknown rather than silently replaying it.
-	if restoredWF != nil && restoredWF.CurrentTaskID != "" {
+	freshTransfer := incoming && reason == "new" && !restoredStop && !restoredRecovery && !restoredWF.HasUnknownOutcome()
+	liveCheckpoint := freshTransfer && c.canCheckpoint && checkpoint.matches(restoredWF)
+	if restoredWF != nil && restoredWF.CurrentTaskID != "" && !liveCheckpoint {
 		if restoredWF.MarkCurrentUnknown("会话重启或恢复时该任务仍在执行中，结果未知，请先核对副作用") {
 			_ = ctx.AppendEntry(entryWorkflow, restoredWF)
 		}
@@ -278,12 +287,14 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) *workflow.St
 	c.userStopRequested = restoredStop
 	c.roleRecoveryPending = restoredRecovery
 	c.handoffPkg = restoredHandoff
+	if liveCheckpoint || checkpoint.matches(transferred) {
+		c.checkpoint = checkpoint
+	}
 	c.mu.Unlock()
 
 	c.bar.reset(ctx)
 	c.refreshStatus(ctx)
-	if incoming && reason == "new" && !restoredStop && !restoredRecovery &&
-		restoredWF.NextReadyTask() != nil && !restoredWF.HasUnknownOutcome() {
+	if freshTransfer && (liveCheckpoint || restoredWF.NextReadyTask() != nil) {
 		return restoredWF
 	}
 	return nil
@@ -298,6 +309,9 @@ func (c *controller) persistWorkflow(ctx sdk.Context, wf *workflow.State) error 
 	}
 	c.mu.Lock()
 	c.wf = wf
+	if !c.checkpoint.matches(wf) {
+		c.checkpoint = taskCheckpoint{}
+	}
 	c.transferred = nil
 	c.autoHandoff = nil
 	c.handoffPkg = nil

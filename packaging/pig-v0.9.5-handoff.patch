@@ -62,7 +62,66 @@
 +	}) {
 --- a/coding/extension/host/subprocess/host.go
 +++ b/coding/extension/host/subprocess/host.go
-@@ -1193 +1193,2 @@
+@@ -1193 +1193,3 @@
 -	}{AgentDir: h.hostInfo.AgentDir, ConfigDirName: h.hostInfo.ConfigDirName, PackageDir: h.hostInfo.PackageDir, Version: h.hostInfo.Version}
 +		SettledSessionSwitch bool `json:"settledSessionSwitch"`
-+	}{AgentDir: h.hostInfo.AgentDir, ConfigDirName: h.hostInfo.ConfigDirName, PackageDir: h.hostInfo.PackageDir, Version: h.hostInfo.Version, SettledSessionSwitch: true}
++		WorkflowCheckpoint   bool `json:"workflowCheckpoint"`
++	}{AgentDir: h.hostInfo.AgentDir, ConfigDirName: h.hostInfo.ConfigDirName, PackageDir: h.hostInfo.PackageDir, Version: h.hostInfo.Version, SettledSessionSwitch: true, WorkflowCheckpoint: true}
+--- a/coding/extension/events.go
++++ b/coding/extension/events.go
+@@ -114,0 +115,11 @@
++
++// SessionBeforeContinueEvent is a lightweight cancellable checkpoint. No
++// transcript is copied across the extension bridge on each tool batch.
++type SessionBeforeContinueEvent struct {
++	Type        string   `json:"type"`
++	Percent     *float64 `json:"percent,omitempty"`
++	Threshold   bool     `json:"threshold"`
++	ToolResults int      `json:"toolResults"`
++}
++
++func (SessionBeforeContinueEvent) extensionEvent() {}
+--- a/coding/extension/host/inproc/runner.go
++++ b/coding/extension/host/inproc/runner.go
+@@ -3171 +3171,2 @@
+-	case extension.SessionBeforeSwitchEvent, *extension.SessionBeforeSwitchEvent,
++	case extension.SessionBeforeContinueEvent, *extension.SessionBeforeContinueEvent,
++		extension.SessionBeforeSwitchEvent, *extension.SessionBeforeSwitchEvent,
+--- a/coding/session_boundaries.go
++++ b/coding/session_boundaries.go
+@@ -40,0 +41,6 @@
++		if !continued && decision == nil && s.yieldForHandoff(ctx, turn) {
++			// handlePostAgentRun must not compact the outgoing session. Only
++			// consume this turn's check, never disable compaction globally.
++			s.lastAssistantMessage = nil
++			return &agent.AgentTurnDecision{Action: agent.AgentTurnEnd}, nil
++		}
+@@ -45,0 +52,28 @@
++}
++
++// Both the assistant message and the entire tool batch are now persisted.
++// This precedes prepareNextTurn (in-run compaction) and the post-run check.
++func (s *Session) yieldForHandoff(ctx context.Context, turn agent.AgentTurnContext) bool {
++	const kind = "devflow_before_continue"
++	runner := s.currentRunner()
++	if runner == nil || !runner.HasHandlers(kind) || s.agentRunAborted(ctx) || s.agent.HasQueuedMessages() ||
++		turn.Message == nil || (turn.Message.StopReason != ai.StopReasonToolUse && turn.Message.StopReason != ai.StopReasonStop) {
++		return false
++	}
++	usage := s.ContextUsage()
++	if usage == nil {
++		return false
++	}
++	event := extension.SessionBeforeContinueEvent{Type: kind, Percent: usage.Percent, ToolResults: len(turn.ToolResults)}
++	if settings, err := s.compactionSettings(); err == nil {
++		// Include large trailing tool results even if the last reported
++		// model usage alone would still be below the threshold.
++		if usage.Tokens != nil {
++			event.Threshold = compaction.ShouldCompact(*usage.Tokens, usage.ContextWindow, settings)
++		} else if model := s.limitsModel(); model != nil {
++			event.Threshold, _ = s.exceedsCompactionThreshold(model, s.inner.Load().BuildSessionProjectionView())
++		}
++	}
++	s.endEventTask()
++	result, err := runner.Emit(ctx, event)
++	return err == nil && beforeResultCancelled(result) && !s.agentRunAborted(ctx) && !s.agent.HasQueuedMessages()
