@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"devflow/internal/handoff"
@@ -19,6 +20,7 @@ type taskCheckpoint struct {
 	WorkflowID string `json:"workflowId"`
 	TaskID     string `json:"taskId"`
 	Attempt    int    `json:"attempt"`
+	ElapsedMS  int64  `json:"elapsedMs,omitempty"`
 	Guidance   string `json:"guidance,omitempty"`
 	Recent     string `json:"recent,omitempty"`
 }
@@ -27,6 +29,28 @@ func (p taskCheckpoint) matches(wf *workflow.State) bool {
 	task := wf.CurrentTask()
 	return task != nil && wf.Status == workflow.StatusRunning && task.Status == workflow.TaskInProgress &&
 		task.Role.Valid() && p.WorkflowID == wf.WorkflowID && p.TaskID == task.ID && p.Attempt == task.Attempt && p.Attempt > 0
+}
+
+func (p taskCheckpoint) elapsed(wf *workflow.State) time.Duration {
+	if !p.matches(wf) || p.ElapsedMS <= 0 {
+		return 0
+	}
+	return time.Duration(p.ElapsedMS) * time.Millisecond
+}
+
+func (c *controller) saveTaskTime(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p := c.progressLocked(); p != nil {
+		p.ElapsedMS = d.Milliseconds()
+		// beforeContinue copied the checkpoint before agent_end froze the timer.
+		if h := c.autoHandoff; h != nil && h.checkpoint.matches(c.wf) {
+			h.checkpoint.ElapsedMS = p.ElapsedMS
+		}
+	}
 }
 
 func (c *controller) progressLocked() *taskCheckpoint {

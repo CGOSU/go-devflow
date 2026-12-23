@@ -179,14 +179,15 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		c.compactDispatch = nil
 		c.lastAssistantStop = ""
 		c.activeTools = map[string]bool{}
+		prior := c.checkpoint.elapsed(c.wf)
 		c.mu.Unlock()
 		c.savings.beginTurn()
-		c.bar.begin(ctx, c.statusRoleLabel(), c.statusModelLabel(ctx), c.statusProgressLabel())
+		c.bar.begin(ctx, c.statusRoleLabel(), c.statusModelLabel(ctx), c.statusProgressLabel(), prior)
 		return nil, nil
 	})
 	e.OnEvent("agent_end", func(ctx sdk.Context, _ map[string]any) (any, error) {
 		// PiG can still compact or retry before agent_settled.
-		c.bar.finish(ctx, nil)
+		c.saveTaskTime(c.bar.finish(ctx, nil))
 		c.refreshStatus(ctx)
 		if notice := c.savings.finishTurnNotice(); notice != "" {
 			ctx.Notify(notice, "info")

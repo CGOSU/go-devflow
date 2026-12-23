@@ -1,8 +1,10 @@
 package devflow
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"devflow/internal/handoff"
@@ -50,6 +52,34 @@ func TestCheckpointNeedsLiveToolBoundary(t *testing.T) {
 	c.lastAssistantStop = "stop"
 	if c.armCheckpointLocked("session", false) {
 		t.Fatal("text-only reply cannot authorize continuing an unfinished task")
+	}
+}
+
+func TestCheckpointCarriesTaskTimeOnlyForSameAttempt(t *testing.T) {
+	c := checkpointController(t)
+	if !c.armCheckpointLocked("session", true) {
+		t.Fatal("failed to checkpoint")
+	}
+	c.saveTaskTime(65 * time.Second)
+	data, err := json.Marshal(c.autoHandoff.checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored taskCheckpoint
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	wf := c.wf.Clone()
+	wf.SessionID = "new"
+	start := time.Unix(1000, 0)
+	b := &statusBar{taskTime: restored.elapsed(wf), active: &activity{started: start, changed: start, phase: "准备中"}}
+	b.finishLocked(start.Add(5*time.Second), nil)
+	if b.taskTime != 70*time.Second || b.total != 5*time.Second {
+		t.Fatalf("task=%v, new session=%v", b.taskTime, b.total)
+	}
+	wf.CurrentTask().Attempt++
+	if restored.elapsed(wf) != 0 || restored.elapsed(nil) != 0 {
+		t.Fatal("timer leaked into another attempt or unrelated request")
 	}
 }
 

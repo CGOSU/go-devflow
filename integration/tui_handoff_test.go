@@ -1,7 +1,9 @@
 package integration
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,11 +32,41 @@ func TestFusedTUIAutoHandoff(t *testing.T) {
 		dir := t.TempDir()
 		setAgentSettings(t, dir, `{"compaction":{"enabled":true,"keepRecentTokens":512,"reserveTokens":4096}}`)
 		srv := startCheckpointLLM(t, 28000)
-		runTUIHandoff(t, bin, expect, dir, srv.URL)
+		logs := runTUIHandoff(t, bin, expect, dir, srv.URL)
+		before, after := checkpointTime(t, logs[0]), checkpointTime(t, logs[1])
+		if before <= 0 || before != after {
+			t.Fatalf("task time changed during handoff: %dms → %dms", before, after)
+		}
 	})
 }
 
-func runTUIHandoff(t *testing.T, bin, expect, dir, url string) {
+func checkpointTime(t *testing.T, path string) int64 {
+	t.Helper()
+	log, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range bytes.Lines(log) {
+		var entry struct {
+			CustomType string
+			Data       json.RawMessage
+		}
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry.CustomType == "devflow.workflow.checkpoint.v2" {
+			var checkpoint struct{ ElapsedMS int64 }
+			if err := json.Unmarshal(entry.Data, &checkpoint); err != nil {
+				t.Fatal(err)
+			}
+			return checkpoint.ElapsedMS
+		}
+	}
+	t.Fatalf("missing task checkpoint in %s", path)
+	return 0
+}
+
+func runTUIHandoff(t *testing.T, bin, expect, dir, url string) []string {
 	t.Helper()
 	agent := filepath.Join(dir, "agent")
 	setMockModel(t, agent, url)
@@ -62,11 +94,16 @@ func runTUIHandoff(t *testing.T, bin, expect, dir, url string) {
 		"PIG_BIN=" + bin, "PIG_CODING_AGENT_DIR=" + agent, "PIG_OFFLINE=1",
 		"DEVFLOW_STATE_DIR=" + filepath.Join(dir, "state"),
 	}
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("waiting for TUI handoff: %v\n%s", err, out[max(0, len(out)-3000):])
+	}
+	if !bytes.Contains(out, []byte("本次用时")) {
+		t.Fatalf("task timer missing from TUI: %s", out[max(0, len(out)-3000):])
 	}
 	logs, err := filepath.Glob(filepath.Join(dir, "sessions", "*.jsonl"))
 	if err != nil || len(logs) != 2 {
 		t.Fatalf("expected two persisted sessions, got %v (err=%v)", logs, err)
 	}
+	return logs
 }

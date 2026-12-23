@@ -19,6 +19,7 @@ type statusBar struct {
 	progress string
 	model    string
 	last     []string
+	taskTime time.Duration // Finished intervals for this task attempt, including prior sessions.
 	total    time.Duration
 	rendered string
 }
@@ -41,14 +42,15 @@ func (b *statusBar) reset(ctx sdk.Context) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.stopLocked()
-	b.role, b.progress, b.model, b.rendered, b.last, b.total = "", "", "", "", nil, 0
+	b.role, b.progress, b.model, b.rendered = "", "", "", ""
+	b.last, b.taskTime, b.total = nil, 0, 0
 	if b.savings != nil {
 		b.savings.reset()
 	}
 	ctx.ClearStatus("devflow")
 }
 
-func (b *statusBar) begin(ctx sdk.Context, role, model, progress string) {
+func (b *statusBar) begin(ctx sdk.Context, role, model, progress string, prior time.Duration) {
 	if ctx.Mode() != "tui" {
 		return
 	}
@@ -62,6 +64,7 @@ func (b *statusBar) begin(ctx sdk.Context, role, model, progress string) {
 	b.model = cleanLine(model)
 	b.progress = progress
 	b.last = nil
+	b.taskTime = prior
 	width := ctx.Width()
 	b.paintLocked(ctx, width, now)
 	done := make(chan struct{})
@@ -92,24 +95,31 @@ func (b *statusBar) observe(kind string, event map[string]any) {
 	}
 }
 
-func (b *statusBar) finish(ctx sdk.Context, err error) {
+func (b *statusBar) finish(ctx sdk.Context, err error) time.Duration {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	a := b.active
-	if a == nil {
-		return
+	if b.active == nil {
+		return 0
 	}
 	now := time.Now()
-	b.total += now.Sub(a.started)
+	b.finishLocked(now, err)
+	if ctx.Mode() == "tui" {
+		b.paintLocked(ctx, ctx.Width(), now)
+	}
+	return b.taskTime
+}
+
+func (b *statusBar) finishLocked(now time.Time, err error) {
+	a := b.active
+	d := now.Sub(a.started)
+	b.taskTime += d
+	b.total += d
 	b.last = a.result
 	if err != nil && len(b.last) == 0 {
 		b.last = []string{"请求未完成"}
 	}
-	b.last = append(b.last, "累计 "+elapsed(b.total))
+	b.last = append(b.last, "会话累计 "+elapsed(b.total))
 	b.stopLocked()
-	if ctx.Mode() == "tui" {
-		b.paintLocked(ctx, ctx.Width(), now)
-	}
 }
 
 func (b *statusBar) update(ctx sdk.Context, role, progress, model string) {
@@ -136,9 +146,15 @@ func (b *statusBar) line(width int, now time.Time) string {
 
 func (b *statusBar) renderLine(width int, now time.Time, styleSavings func(string) string) string {
 	role, action, extras := b.role, b.progress, b.last
+	taskTime := b.taskTime
 	if a := b.active; a != nil {
+		taskTime += now.Sub(a.started)
 		live := a.live(now)
 		role, action, extras = a.role, live[0], live[1:]
+	}
+	timer := ""
+	if b.active != nil || b.last != nil {
+		timer = "本次用时 " + elapsed(taskTime)
 	}
 	speed := ""
 	if len(extras) > 0 && (strings.HasSuffix(extras[0], " TPS") || extras[0] == "TPS —") {
@@ -146,7 +162,10 @@ func (b *statusBar) renderLine(width int, now time.Time, styleSavings func(strin
 	}
 	savings := b.savings.label()
 	fits := func() bool {
-		return width <= 0 || tui.VisibleWidth(statusLine(0, role, action, speed, savings)) <= width
+		return width <= 0 || tui.VisibleWidth(statusLine(0, role, timer, action, speed, savings)) <= width
+	}
+	if !fits() && timer != "" {
+		timer = "本次 " + elapsed(taskTime)
 	}
 	if !fits() && savings != "" {
 		savings = b.savings.compactLabel()
@@ -167,7 +186,10 @@ func (b *statusBar) renderLine(width int, now time.Time, styleSavings func(strin
 	}
 	if !fits() {
 		var compact []string
-		for _, field := range []string{role, action, speed, styledSavings} {
+		if tui.VisibleWidth(role+" "+timer) > width && timer != "" {
+			role = ""
+		}
+		for _, field := range []string{role, timer, action, speed, styledSavings} {
 			next := append(compact, field)
 			if field != "" && tui.VisibleWidth(strings.Join(next, " ")) <= width {
 				compact = next
@@ -175,7 +197,7 @@ func (b *statusBar) renderLine(width int, now time.Time, styleSavings func(strin
 		}
 		return strings.Join(compact, " ")
 	}
-	parts := []string{role, action, speed, styledSavings}
+	parts := []string{role, timer, action, speed, styledSavings}
 	parts = append(parts, extras...)
 	return statusLine(width, parts...)
 }

@@ -50,6 +50,34 @@ func TestActivityLiveAndFinalMetrics(t *testing.T) {
 	}
 }
 
+func TestStatusBarTaskTime(t *testing.T) {
+	start := time.Unix(100, 0)
+	b := &statusBar{role: "开发测试", total: 3 * time.Minute}
+	if got := b.line(100, start); strings.Contains(got, "本次") {
+		t.Fatalf("unexpected timer before first request: %s", got)
+	}
+	a := &activity{started: start, changed: start, role: b.role, phase: "准备中"}
+	b.active = a
+	a.observe("turn_start", nil, start)
+	a.observe("tool_execution_start", map[string]any{"toolCallId": "id", "toolName": "read"}, start.Add(time.Minute))
+	now := start.Add(62 * time.Second)
+	if got := b.line(100, now); !strings.Contains(got, "本次用时 1m2s") || !strings.Contains(got, "执行 read 2.0s") {
+		t.Fatalf("task and phase timers: %s", got)
+	}
+	a.observe("tool_execution_end", map[string]any{"toolCallId": "id"}, now)
+	a.observe("turn_start", nil, now)
+	now = now.Add(time.Second)
+	for _, width := range []int{16, 32, 40, 80} {
+		if got := b.line(width, now); !strings.Contains(got, "1m3s") || tui.VisibleWidth(got) > width {
+			t.Errorf("timer at width %d: %q", width, got)
+		}
+	}
+	b.finishLocked(now, nil)
+	if got := b.line(100, now.Add(time.Hour)); !strings.Contains(got, "本次用时 1m3s") || !strings.Contains(got, "会话累计 4m3s") {
+		t.Fatalf("frozen task and session totals: %s", got)
+	}
+}
+
 func TestStatusBarCompactWidthAndSavings(t *testing.T) {
 	m := newSavingsMeter()
 	m.beginTurn()
@@ -61,15 +89,16 @@ func TestStatusBarCompactWidthAndSavings(t *testing.T) {
 		savings:  m,
 		role:     "开发测试",
 		progress: "执行中 1/3",
-		last:     []string{"42.0 TPS", "累计 3.0s"},
+		taskTime: 3 * time.Second,
+		last:     []string{"42.0 TPS", "会话累计 3.0s"},
 	}
 	wide := b.line(120, time.Now())
 	if !strings.Contains(wide, "开发测试") || !strings.Contains(wide, "42.0 TPS") || !strings.Contains(wide, "↓省≈3.0k tok (-75%)") {
 		t.Fatalf("unexpected wide status line: %s", wide)
 	}
 	narrow := b.line(40, time.Now())
-	if tui.VisibleWidth(narrow) > 40 {
-		t.Fatalf("narrow line exceeds width 40: %q (%d)", narrow, tui.VisibleWidth(narrow))
+	if tui.VisibleWidth(narrow) > 40 || !strings.Contains(narrow, "本次 3.0s") {
+		t.Fatalf("unexpected narrow status line: %q (%d)", narrow, tui.VisibleWidth(narrow))
 	}
 	notice1 := m.finishTurnNotice()
 	if !strings.Contains(notice1, "本轮精简 1 次") || !strings.Contains(notice1, "省≈3.0k tok (-75%)") {
