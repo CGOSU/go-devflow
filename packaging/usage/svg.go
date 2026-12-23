@@ -101,7 +101,7 @@ text { font: 18px -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHe
 	b.text(408, 168, "label", "总 Token", 22)
 	b.text(408, 219, "metric", formatNumber(r.Tokens), 14)
 	elapsed := "执行时间"
-	if r.MeasuredRuns == 0 {
+	if r.MeasuredRuns == 0 || r.PendingRuns > 0 {
 		elapsed = "估算执行时间"
 	}
 	b.text(912, 168, "label right", elapsed, 22)

@@ -57,7 +57,7 @@ func sessionFiles(root string) ([]string, error) {
 	return paths, err
 }
 
-func scanSessions(root string, previous map[string]*cachedSession, stats *scanStats) (map[string]*cachedSession, error) {
+func scanSessions(root string, previous map[string]*cachedSession, verify bool, stats *scanStats) (map[string]*cachedSession, error) {
 	paths, err := sessionFiles(root)
 	if err != nil {
 		return nil, err
@@ -65,7 +65,7 @@ func scanSessions(root string, previous map[string]*cachedSession, stats *scanSt
 	files := make(map[string]*cachedSession, len(paths))
 	stats.FilesRemoved = len(previous)
 	for _, path := range paths {
-		session, err := scanSession(path, previous[path], stats)
+		session, err := scanSession(path, previous[path], verify, stats)
 		if errors.Is(err, os.ErrNotExist) {
 			continue // Rotated between directory listing and open.
 		}
@@ -80,7 +80,22 @@ func scanSessions(root string, previous map[string]*cachedSession, stats *scanSt
 	return files, nil
 }
 
-func scanSession(path string, prev *cachedSession, stats *scanStats) (*cachedSession, error) {
+func scanSession(path string, prev *cachedSession, verify bool, stats *scanStats) (*cachedSession, error) {
+	// Between fingerprint checks, avoid opening unchanged historical logs.
+	// A growing file still needs the prefix check below before importing its tail.
+	if prev != nil && !verify {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("会话文件不是普通文件")
+		}
+		if info.Size() == prev.Size && info.ModTime().UnixNano() == prev.ModifiedNS {
+			stats.FilesSkipped++
+			return prev, nil
+		}
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err

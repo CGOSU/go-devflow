@@ -2,6 +2,7 @@ package devflow
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -19,6 +20,8 @@ type savingsMeter struct {
 	turnOriginal     int
 	turnPreview      int
 	started          time.Time
+	runID            int64
+	seq              int
 	pending          bool
 	l2Bytes, l3Bytes int
 }
@@ -68,25 +71,52 @@ func (m *savingsMeter) beginTurn() {
 	m.turnOriginal = 0
 	m.turnPreview = 0
 	m.started = time.Now()
+	// Older usage readers decode every value as an integer. Use a positive
+	// JSON-safe number alongside startedAt to distinguish concurrent runs.
+	m.runID = 1 + rand.Int64N(1<<53-1)
+	m.seq = 0
 	m.pending = false
 	m.l2Bytes, m.l3Bytes = 0, 0
 }
 
 // The host may rebuild context several times or abort before sending. Charge
 // the last projection once, and only when the corresponding reply succeeds.
-func (m *savingsMeter) finishRequest(stop string) {
+func (m *savingsMeter) finishRequest(stop string) (runProgress, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.pending && (stop == "stop" || stop == "toolUse" || stop == "length") {
-		m.l2Bytes += m.projection.PreviewSavedBytes
-		m.l3Bytes += m.projection.ReadSavedBytes
+	if !m.pending || m.started.IsZero() {
+		return runProgress{}, false
 	}
 	m.pending = false
+	if stop != "stop" && stop != "toolUse" && stop != "length" {
+		return runProgress{}, false
+	}
+	beforeL2, beforeL3 := m.l2Bytes/4, m.l3Bytes/4
+	m.l2Bytes += m.projection.PreviewSavedBytes
+	m.l3Bytes += m.projection.ReadSavedBytes
+	if m.l2Bytes/4 == beforeL2 && m.l3Bytes/4 == beforeL3 {
+		return runProgress{}, false
+	}
+	// Cumulative byte totals preserve rounding and tolerate a missed write.
+	m.seq++
+	return runProgress{
+		RunID: m.runID, StartedAt: m.started.UnixMilli(), Seq: m.seq,
+		L2Saved: m.l2Bytes / 4, L3Saved: m.l3Bytes / 4,
+	}, true
+}
+
+type runProgress struct {
+	RunID     int64 `json:"runId"`
+	StartedAt int64 `json:"startedAt"`
+	Seq       int   `json:"seq"`
+	L2Saved   int   `json:"l2Saved"`
+	L3Saved   int   `json:"l3Saved"`
 }
 
 // Stored as a private session entry. No message content or cumulative timer
 // is copied into a new session during handoff.
 type runUsage struct {
+	RunID      int64 `json:"runId"`
 	StartedAt  int64 `json:"startedAt"`
 	DurationMS int64 `json:"durationMs"`
 	L1Saved    int   `json:"l1Saved"`
@@ -103,7 +133,7 @@ func (m *savingsMeter) takeRun() (runUsage, bool) {
 	start := m.started
 	m.started = time.Time{}
 	return runUsage{
-		StartedAt: start.UnixMilli(), DurationMS: time.Since(start).Milliseconds(),
+		RunID: m.runID, StartedAt: start.UnixMilli(), DurationMS: time.Since(start).Milliseconds(),
 		L1Saved: max(0, m.turnOriginal-m.turnPreview), L2Saved: m.l2Bytes / 4, L3Saved: m.l3Bytes / 4,
 	}, true
 }

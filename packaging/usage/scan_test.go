@@ -51,9 +51,10 @@ func TestSessionCheckpoints(t *testing.T) {
 	dir := t.TempDir()
 	root, db := filepath.Join(dir, "sessions"), filepath.Join(dir, "cache.json")
 	path := filepath.Join(root, "s.jsonl")
+	now := time.Now()
 	refresh := func(inputs ...int64) scanStats {
 		t.Helper()
-		events, stats := loadFixture(t, root, db, true, time.Now())
+		events, stats := loadFixture(t, root, db, false, now)
 		if len(events) != len(inputs) {
 			t.Fatalf("events=%+v, want inputs %v", events, inputs)
 		}
@@ -89,8 +90,17 @@ func TestSessionCheckpoints(t *testing.T) {
 	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if stats := refresh(1, 2, 4); stats.FilesRebuilt != 1 {
-		t.Fatalf("same-size rewrite %+v", stats)
+	events, stats := loadFixture(t, root, db, true, now)
+	if stats.FilesRebuilt != 1 || len(events) != 3 || events[2].Input != 4 {
+		t.Fatalf("forced same-size rewrite events=%+v stats=%+v", events, stats)
+	}
+	writeFixture(t, path, first+second+"\n"+usageLine(5)+"\n")
+	changed := info.ModTime().Add(time.Minute)
+	if err := os.Chtimes(path, changed, changed); err != nil {
+		t.Fatal(err)
+	}
+	if stats := refresh(1, 2, 5); stats.FilesRebuilt != 1 {
+		t.Fatalf("same-size rewrite with changed mtime %+v", stats)
 	}
 	writeFixture(t, path, first)
 	if stats := refresh(1); stats.FilesRebuilt != 1 {

@@ -19,7 +19,7 @@ YYYY-MM、YYYY-MM-DD、两个 YYYY-MM-DD（含首尾）或 all。
   --project <项目>   按项目目录路径或目录名筛选
   --model <模型>     按 provider/model 或模型名筛选
   --workflow <ID>    按完整工作流 ID 筛选
-  --update           立即刷新缓存（默认每小时或跨日后刷新）
+  --update           立即校验所有文件指纹（每次查询已自动增量刷新）
   --details          展开读写量、缓存节省、耗时、三级精简及各组费用
   --db <路径>        指定 JSON 统计缓存文件
   --output <路径>    导出 SVG 对账单

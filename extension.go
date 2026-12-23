@@ -201,9 +201,7 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		// PiG can still compact or retry before agent_settled.
 		c.saveTaskTime(c.bar.finish(ctx, nil))
 		if run, ok := c.savings.takeRun(); ok {
-			if file, err := ctx.GetSessionFile(); err == nil && file != nil && *file != "" {
-				_ = ctx.AppendEntry("devflow.usage.v1", run)
-			}
+			appendUsage(ctx, "devflow.usage.v1", run)
 		}
 		c.refreshStatus(ctx)
 		if notice := c.savings.finishTurnNotice(); notice != "" {
@@ -231,6 +229,14 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 	}
 }
 
+// Private session metadata only. Keep SDK calls outside the controller lock
+// and never put accounting data in the messages sent to the model.
+func appendUsage(ctx sdk.Context, kind string, data any) {
+	if file, err := ctx.GetSessionFile(); err == nil && file != nil && *file != "" {
+		_ = ctx.AppendEntry(kind, data)
+	}
+}
+
 func (c *controller) observeActivity(ctx sdk.Context, kind string, ev map[string]any) {
 	switch kind {
 	case "turn_start":
@@ -255,13 +261,18 @@ func (c *controller) observeActivity(ctx sdk.Context, kind string, ev map[string
 		}
 	case "message_end":
 		if m, ok := ev["message"].(map[string]any); ok {
+			var progress runProgress
+			var changed bool
 			c.mu.Lock()
 			if m["role"] == "assistant" {
 				c.lastAssistantStop, _ = m["stopReason"].(string)
-				c.savings.finishRequest(c.lastAssistantStop)
+				progress, changed = c.savings.finishRequest(c.lastAssistantStop)
 			}
 			c.observeProgressLocked(m)
 			c.mu.Unlock()
+			if changed {
+				appendUsage(ctx, "devflow.usage.progress.v1", progress)
+			}
 		}
 	}
 	if ctx.Mode() == "tui" {

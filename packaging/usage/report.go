@@ -124,13 +124,16 @@ func hitRate(r row) string {
 
 func levels(r row) [3]string {
 	values := [3]string{formatNumber(r.L1Saved), "—", "—"}
-	if r.MeasuredRuns > 0 {
+	if r.MeasuredRuns > 0 || r.PendingRuns > 0 {
 		values[1], values[2] = formatNumber(r.L2Saved), formatNumber(r.L3Saved)
 	}
 	return values
 }
 
 func runNote(r row) string {
+	if r.PendingRuns > 0 {
+		return fmt.Sprintf("%d 轮已结算，%d 轮未结算", r.MeasuredRuns, r.PendingRuns)
+	}
 	if r.MeasuredRuns == 0 {
 		return "旧日志仅记录 L1"
 	}
@@ -347,7 +350,7 @@ func formatReport(s summary, columns int, color, details bool) string {
 		p.fields("", "暂无用量记录", "用 pi-usage --update 刷新")
 	} else {
 		elapsed := "执行时间"
-		if r.MeasuredRuns == 0 {
+		if r.MeasuredRuns == 0 || r.PendingRuns > 0 {
 			elapsed = "估算执行时间"
 		}
 		p.readings([]reading{

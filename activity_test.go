@@ -122,14 +122,31 @@ func TestRunUsageCountsSuccessfulProjectionsOnce(t *testing.T) {
 	p := sol.Projection{PreviewSavedBytes: 400, ReadSavedBytes: 800}
 	m.setProjection(p)
 	m.setProjection(p)
-	m.finishRequest("toolUse")
-	m.finishRequest("stop")
+	first, ok := m.finishRequest("toolUse")
+	if !ok || first.RunID == 0 || first.Seq != 1 || first.L2Saved != 100 || first.L3Saved != 200 {
+		t.Fatalf("missing first projection: %+v", first)
+	}
+	if _, ok := m.finishRequest("stop"); ok {
+		t.Fatal("duplicate message_end recorded")
+	}
+	for _, reason := range []string{"aborted", "error"} {
+		m.setProjection(p)
+		if _, ok := m.finishRequest(reason); ok {
+			t.Fatalf("recorded %s", reason)
+		}
+	}
+	m.setProjection(sol.Projection{})
+	if _, ok := m.finishRequest("stop"); ok {
+		t.Fatal("recorded unchanged totals")
+	}
 	m.setProjection(p)
-	m.finishRequest("aborted")
-	m.setProjection(p)
-	m.finishRequest("stop")
+	second, ok := m.finishRequest("stop")
+	if !ok || second.RunID != first.RunID || second.Seq != 2 || second.L2Saved != 200 || second.L3Saved != 400 {
+		t.Fatalf("incorrect cumulative progress: %+v", second)
+	}
 	run, ok := m.takeRun()
-	if !ok || run.StartedAt <= 0 || run.L1Saved != 3000 || run.L2Saved != 200 || run.L3Saved != 400 {
+	if !ok || run.StartedAt <= 0 || run.StartedAt != second.StartedAt || run.RunID != second.RunID ||
+		run.L1Saved != 3000 || run.L2Saved != 200 || run.L3Saved != 400 {
 		t.Fatalf("incorrect run totals: %+v", run)
 	}
 	if _, ok := m.takeRun(); ok {
@@ -137,7 +154,24 @@ func TestRunUsageCountsSuccessfulProjectionsOnce(t *testing.T) {
 	}
 	m.beginTurn()
 	other, _ := m.takeRun()
-	if other.L1Saved+other.L2Saved+other.L3Saved != 0 {
+	if other.RunID == run.RunID || other.L1Saved+other.L2Saved+other.L3Saved != 0 {
 		t.Fatalf("previous run counted again: %+v", other)
+	}
+}
+
+func TestProgressAccumulatesPartialTokens(t *testing.T) {
+	m := newSavingsMeter()
+	m.beginTurn()
+	for i := 1; i <= 4; i++ {
+		m.setProjection(sol.Projection{PreviewSavedBytes: 1, ReadSavedBytes: 3})
+		progress, ok := m.finishRequest("length")
+		if ok != (i > 1) || progress.L2Saved != i/4 || progress.L3Saved != 3*i/4 {
+			t.Fatalf("request %d: %+v, emitted=%t", i, progress, ok)
+		}
+	}
+	m.reset()
+	m.setProjection(sol.Projection{PreviewSavedBytes: 100})
+	if _, ok := m.finishRequest("toolUse"); ok {
+		t.Fatal("previous session leaked a late reply")
 	}
 }

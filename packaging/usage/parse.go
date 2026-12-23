@@ -148,11 +148,23 @@ func parseEntry(line []byte, source string, lineNo int) (usageEvent, bool) {
 			}
 		case "devflow.workflow.transferred.v2":
 			e.Kind = "transfer"
-		case "devflow.usage.v1":
-			var v struct{ StartedAt, DurationMS, L1Saved, L2Saved, L3Saved int64 }
-			if json.Unmarshal(entry.Data, &v) == nil && v.StartedAt > 0 && v.StartedAt <= e.TimeMS && v.DurationMS >= 0 {
-				e.Kind, e.StartedAt, e.DurationMS = "run", v.StartedAt, v.DurationMS
-				e.L1Saved, e.L2Saved, e.L3Saved = max(0, v.L1Saved), max(0, v.L2Saved), max(0, v.L3Saved)
+		case "devflow.usage.v1", "devflow.usage.progress.v1":
+			var v struct {
+				RunID, StartedAt, Seq                 int64
+				DurationMS, L1Saved, L2Saved, L3Saved int64
+			}
+			if json.Unmarshal(entry.Data, &v) != nil || v.StartedAt <= 0 || v.StartedAt > e.TimeMS || v.DurationMS < 0 {
+				return usageEvent{}, false
+			}
+			e.RunID, e.StartedAt = v.RunID, v.StartedAt
+			e.L2Saved, e.L3Saved = max(0, v.L2Saved), max(0, v.L3Saved)
+			if entry.CustomType == "devflow.usage.progress.v1" {
+				if v.RunID <= 0 || v.Seq <= 0 || v.L2Saved < 0 || v.L3Saved < 0 {
+					return usageEvent{}, false
+				}
+				e.Kind, e.Seq = "progress", v.Seq
+			} else {
+				e.Kind, e.DurationMS, e.L1Saved = "run", v.DurationMS, max(0, v.L1Saved)
 			}
 		case "pi-token-speed":
 			var v struct {

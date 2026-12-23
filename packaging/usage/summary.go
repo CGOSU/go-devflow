@@ -43,6 +43,11 @@ func sessionObservations(events []usageEvent) []observation {
 			terminal = e.Status == "completed" || e.Status == "cancelled"
 		case "transfer":
 			terminal = true
+		case "progress":
+			// PiG fires message_end before persisting that assistant reply.
+			if i+1 < len(events) && events[i+1].Kind == "assistant" {
+				o.Model = events[i+1].Model
+			}
 		case "assistant":
 			if model == "" {
 				for j := 0; j < i; j++ {
@@ -54,7 +59,7 @@ func sessionObservations(events []usageEvent) []observation {
 			model = e.Model
 		}
 		o.Project, o.Workflow = project, workflow
-		o.Model = cmp.Or(e.Model, model)
+		o.Model = cmp.Or(o.Model, model)
 		if e.Kind == "run" {
 			first = i + 1
 			if terminal {
@@ -72,7 +77,7 @@ func measureSession(session []observation) {
 	var boundary int
 	for i := range session {
 		o := &session[i]
-		if o.Kind == "speed" {
+		if o.Kind == "speed" || o.Kind == "progress" {
 			continue
 		}
 		if previous != nil && previous.date == o.date {
@@ -107,7 +112,7 @@ func measureSession(session []observation) {
 			var elapsed int64
 			for j := start; j < i; j++ {
 				part := &session[j]
-				if part.Kind == "speed" {
+				if part.Kind == "speed" || part.Kind == "progress" {
 					continue
 				}
 				// System setup can occur after agent_start but before the
@@ -163,6 +168,13 @@ func newCounter(name string) *counter {
 }
 
 func (c *counter) add(o observation) {
+	if o.Kind == "progress" {
+		c.sessions[o.Source] = true
+		c.PendingRuns++
+		c.L2Saved += o.L2Saved
+		c.L3Saved += o.L3Saved
+		return
+	}
 	if o.Kind == "speed" || (o.Kind == "assistant" && o.Output > 0 && o.DurationMS > 0) {
 		c.generationMS += o.DurationMS
 		c.generated += o.Output
@@ -238,6 +250,29 @@ func (c *counter) result() row {
 	return r
 }
 
+type runKey struct{ startedAt, id int64 }
+
+func (e usageEvent) runKey() runKey { return runKey{e.StartedAt, e.RunID} }
+
+// Progress entries are cumulative. Choose one snapshot across all copies of
+// a run before filtering by date or model. A final always supersedes progress.
+// Older finals have no run ID and still use the usual entry deduplication.
+func latestUsage(events []usageEvent) map[runKey]*usageEvent {
+	selected := make(map[runKey]*usageEvent)
+	for i := range events {
+		e := &events[i]
+		if e.RunID == 0 {
+			continue
+		}
+		key := e.runKey()
+		prev := selected[key]
+		if prev == nil || prev.Kind != "run" && (e.Kind == "run" || e.Seq > prev.Seq) {
+			selected[key] = e
+		}
+	}
+	return selected
+}
+
 func summarize(events []usageEvent, f options, checked time.Time) summary {
 	s := summary{Start: f.Start, End: f.End, GroupBy: f.GroupBy, UpdatedAt: checked.Format(time.RFC3339), Rows: []row{}}
 	groups := make(map[string]*counter)
@@ -249,19 +284,26 @@ func summarize(events []usageEvent, f options, checked time.Time) summary {
 		timestamp int64
 	}
 	seen := make(map[identity]bool)
+	selected := latestUsage(events)
 	for len(events) > 0 {
 		n := 1
 		for n < len(events) && events[n].Source == events[0].Source {
 			n++
 		}
-		session := sessionObservations(events[:n])
-		events = events[n:]
-		session = slices.DeleteFunc(session, func(o observation) bool {
+		all := sessionObservations(events[:n])
+		session := all[:0]
+		for i, o := range all {
+			if o.RunID != 0 && selected[o.runKey()] != &events[i] {
+				continue
+			}
 			key := identity{o.ID, o.Kind, o.TimeMS}
-			dup := o.ID != "" && seen[key]
+			if o.ID != "" && seen[key] {
+				continue
+			}
 			seen[key] = true
-			return dup
-		})
+			session = append(session, o)
+		}
+		events = events[n:]
 		measureSession(session)
 		for _, o := range session {
 			if !o.matches(f) {

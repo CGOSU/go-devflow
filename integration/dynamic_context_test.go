@@ -14,12 +14,16 @@ import (
 
 var archivedID = regexp.MustCompile(`df_[a-f0-9]{24}`)
 
-// Each reply in these scenarios calls one tool. Both its call and its receipt
-// must remain adjacent in the messages actually submitted to the provider.
-func checkToolPairs(t *testing.T, req mockReq) {
+// Private entries must never reach the provider or separate a tool call
+// from its receipt, including when the session has been resumed.
+func checkModelContext(t *testing.T, req mockReq) {
 	t.Helper()
 	pending := ""
 	for _, msg := range req.Messages {
+		text := fmt.Sprint(msg.Content)
+		if strings.Contains(text, "devflow.usage.") || strings.Contains(text, "l2Saved") || strings.Contains(text, "l3Saved") {
+			t.Error("private usage record leaked into the model context")
+		}
 		if pending != "" || msg.Role == "tool" {
 			if pending == "" || msg.Role != "tool" || msg.ToolCallID != pending {
 				t.Errorf("tool call %q followed by %s %q", pending, msg.Role, msg.ToolCallID)
@@ -60,9 +64,18 @@ func TestPreviewAgesAndRemainsRecallable(t *testing.T) {
 		t.Fatal(err)
 	}
 	var first, packed mockReq
+	var savings projectionCheck
 	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
-		checkToolPairs(t, req)
+		checkModelContext(t, req)
 		read := receipt(req, "big")
+		if step == 6 || step == 7 {
+			savings.checkLive(t, dir, step-5)
+			checkCachePrefix(t, packed, req)
+			packed = req
+		}
+		if step >= 8 && read != receipt(packed, "big") {
+			t.Error("resumed session changed the projected read")
+		}
 		switch step {
 		case 1, 8:
 			return tc(fmt.Sprint("role", step), "switch_role", `{"role":"developer-test"}`)
@@ -90,11 +103,9 @@ func TestPreviewAgesAndRemainsRecallable(t *testing.T) {
 				t.Errorf("third send should replace %d-byte preview with recallable placeholder, got %d bytes", len(preview), len(read))
 			}
 			packed = req
+			savings = projectionCheck{l2Bytes: len(preview) - len(read)}
 			return tc("three", "bash", `{"command":"printf three"}`)
 		case 6, 9:
-			if step == 6 {
-				checkCachePrefix(t, packed, req)
-			}
 			return tc(fmt.Sprint("lookup", step), "devflow_obs", fmt.Sprintf(`{"action":"search","id":%q,"query":%q}`, archivedID.FindString(read), marker))
 		case 7, 10:
 			if !strings.Contains(lastToolResultText(req), marker) {
@@ -116,8 +127,8 @@ func TestPreviewAgesAndRemainsRecallable(t *testing.T) {
 	if err != nil || !bytes.Contains(log, preview) {
 		t.Fatalf("projecting tool history should preserve the stored preview: %v", err)
 	}
-	usage := readRunUsage(t, log)
-	if len(usage) != 1 || usage[0]["l1Saved"] <= 0 || usage[0]["l2Saved"] != int64(3*(len(receipt(first, "big"))-len(receipt(packed, "big")))/4) || usage[0]["l3Saved"] != 0 {
+	usage := savings.check(t, log, 3, true)
+	if len(usage) != 1 || usage[0].L1Saved <= 0 {
 		t.Fatalf("expected one L1 and three projected L2 sends: %v", usage)
 	}
 	resumed := startHost(t, dir, srv.URL, opts)
@@ -125,23 +136,81 @@ func TestPreviewAgesAndRemainsRecallable(t *testing.T) {
 	resumed.promptAndWaitRuns("recall", "再次核对日志", 1)
 }
 
-func readRunUsage(t *testing.T, log []byte) []map[string]int64 {
+// Each scenario projects one receipt across consecutive requests in one run.
+type projectionCheck struct {
+	priorRuns, l2Bytes, l3Bytes int
+}
+
+// The mock is still holding the next request. Only earlier, successfully
+// answered requests can contribute savings, and agent_end has not yet run.
+func (p projectionCheck) checkLive(t *testing.T, dir string, sends int) {
 	t.Helper()
-	var runs []map[string]int64
+	files, err := filepath.Glob(filepath.Join(dir, "agent", "sessions", "*", "*.jsonl"))
+	if err != nil || len(files) != 1 {
+		t.Errorf("expected one active session: %v, %v", files, err)
+		return
+	}
+	log, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	p.check(t, log, sends, false)
+}
+
+type usageRecord struct {
+	RunID                          int64
+	StartedAt, DurationMS          int64
+	Seq, L1Saved, L2Saved, L3Saved int
+}
+
+func (p projectionCheck) check(t *testing.T, log []byte, sends int, settled bool) []usageRecord {
+	t.Helper()
+	var runs, progress []usageRecord
 	for line := range bytes.Lines(log) {
 		var entry struct {
 			CustomType string
 			Data       json.RawMessage
 		}
 		if err := json.Unmarshal(line, &entry); err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			continue
+		}
+		if entry.CustomType != "devflow.usage.v1" && entry.CustomType != "devflow.usage.progress.v1" {
+			continue
+		}
+		var record usageRecord
+		if err := json.Unmarshal(entry.Data, &record); err != nil || record.StartedAt <= 0 {
+			t.Errorf("invalid usage %s: %v", entry.Data, err)
 		}
 		if entry.CustomType == "devflow.usage.v1" {
-			var run map[string]int64
-			if err := json.Unmarshal(entry.Data, &run); err != nil || run["durationMs"] <= 0 || run["startedAt"] <= 0 {
-				t.Fatalf("invalid run %s: %v", entry.Data, err)
+			if record.DurationMS <= 0 {
+				t.Errorf("invalid run duration: %+v", record)
 			}
-			runs = append(runs, run)
+			runs = append(runs, record)
+		} else {
+			progress = append(progress, record)
+		}
+	}
+	completed := p.priorRuns
+	if settled {
+		completed++
+	}
+	if len(runs) != completed || len(progress) != sends {
+		t.Errorf("expected %d settled runs and %d projected replies, got runs=%v progress=%v", completed, sends, runs, progress)
+		return runs
+	}
+	t.Logf("settled=%t, projected replies=%d, L2=%d L3=%d", settled, sends, progress[sends-1].L2Saved, progress[sends-1].L3Saved)
+	for i, snapshot := range progress {
+		if snapshot.RunID == 0 || snapshot.RunID != progress[0].RunID || snapshot.StartedAt != progress[0].StartedAt ||
+			snapshot.Seq != i+1 || snapshot.L2Saved != (i+1)*p.l2Bytes/4 || snapshot.L3Saved != (i+1)*p.l3Bytes/4 {
+			t.Errorf("unexpected cumulative progress after reply %d: %+v", i+1, snapshot)
+		}
+	}
+	if settled {
+		run, last := runs[p.priorRuns], progress[len(progress)-1]
+		if run.RunID != last.RunID || run.StartedAt != last.StartedAt || run.L2Saved != last.L2Saved || run.L3Saved != last.L3Saved {
+			t.Errorf("final usage %+v differs from last progress %+v", run, last)
 		}
 	}
 	return runs
@@ -163,8 +232,17 @@ func testCompletedTaskProjectsRead(t *testing.T, persist bool) {
 		t.Fatal(err)
 	}
 	var dispatch mockReq
+	var noteBytes int
+	var savings projectionCheck
 	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
-		checkToolPairs(t, req)
+		checkModelContext(t, req)
+		if step == 8 || step == 9 {
+			if persist {
+				savings.checkLive(t, dir, step-7)
+			}
+			checkCachePrefix(t, dispatch, req)
+			dispatch = req
+		}
 		switch step {
 		case 1:
 			return tc("role", "switch_role", `{"role":"architect"}`)
@@ -180,6 +258,7 @@ func testCompletedTaskProjectsRead(t *testing.T, persist bool) {
 			}
 			return tc("finish1", "task_workflow", `{"action":"complete","taskId":"T1","completionSummary":"NOTE_CONFIRMED","verification":["NOTE_TEST_PASS"]}`)
 		case 6:
+			noteBytes = len(receipt(req, "note"))
 			if !strings.Contains(receipt(req, "note"), marker) {
 				t.Error("T1 completion invalidated the cached read before T2 dispatch")
 			}
@@ -197,9 +276,9 @@ func testCompletedTaskProjectsRead(t *testing.T, persist bool) {
 				t.Errorf("expected short receipt after T1, got %d bytes", len(note))
 			}
 			dispatch = req
+			savings = projectionCheck{priorRuns: 2, l3Bytes: noteBytes - len(note)}
 			return tc("verify", "devflow_obs", fmt.Sprintf(`{"action":"search","id":%q,"query":%q}`, archivedID.FindString(note), marker))
 		case 8:
-			checkCachePrefix(t, dispatch, req)
 			if !strings.Contains(lastToolResultText(req), marker) {
 				t.Error("T2 could not recall the evidence from T1")
 			}
@@ -221,8 +300,8 @@ func testCompletedTaskProjectsRead(t *testing.T, persist bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		usage := readRunUsage(t, log)
-		if len(usage) != 3 || usage[0]["l3Saved"] != 0 || usage[1]["l3Saved"] != 0 || usage[2]["l3Saved"] <= 0 {
+		usage := savings.check(t, log, 3, true)
+		if len(usage) != 3 || usage[0].L3Saved != 0 || usage[1].L3Saved != 0 || usage[2].L3Saved <= 0 {
 			t.Fatalf("expected L3 after dispatch only: %v", usage)
 		}
 		return

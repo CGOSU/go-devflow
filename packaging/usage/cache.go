@@ -15,10 +15,12 @@ import (
 
 const cacheFormat = "devflow/pi-usage/v1"
 
+var errCacheChanged = errors.New("扫描期间缓存已被修改")
+
 type usageCache struct {
 	Format    string                    `json:"format"`
 	Root      string                    `json:"sessions"`
-	CheckedAt time.Time                 `json:"checkedAt"`
+	CheckedAt time.Time                 `json:"checkedAt"` // Last check of every file's fingerprint.
 	Files     map[string]*cachedSession `json:"files"`
 }
 
@@ -41,20 +43,29 @@ func loadUsage(sessions, db string, update bool, now time.Time) ([]usageEvent, s
 		cache = usageCache{Format: cacheFormat, Root: root}
 	}
 	age := now.Sub(cache.CheckedAt)
-	if update || cache.Files == nil || age < 0 || age >= time.Hour ||
-		now.Format(time.DateOnly) != cache.CheckedAt.Format(time.DateOnly) {
-		cache.Files, err = scanSessions(root, cache.Files, &stats)
-		if err != nil {
-			return nil, stats, err
-		}
+	verify := update || cache.Files == nil || age < 0 || age >= time.Hour ||
+		now.Format(time.DateOnly) != cache.CheckedAt.Format(time.DateOnly)
+	cache.Files, err = scanSessions(root, cache.Files, verify, &stats)
+	if err != nil {
+		return nil, stats, err
+	}
+	// An active session must not keep postponing checks for silent rewrites
+	// of other sessions with an unchanged size and modification time.
+	if verify {
 		cache.CheckedAt = now
+	}
+	if verify || stats.FilesAppended+stats.FilesRebuilt+stats.FilesRemoved > 0 {
 		if err := writeCache(db, original, cache); err != nil {
-			return nil, stats, fmt.Errorf("写入统计缓存失败 %w", err)
+			// Another query can publish its snapshot first. Keep serving our
+			// own scan, without replacing that file or masking other errors.
+			if !errors.Is(err, errCacheChanged) || !hasConcurrentCache(db, root) {
+				return nil, stats, fmt.Errorf("写入统计缓存失败 %w", err)
+			}
 		}
 		stats.Refreshed = true
 	}
 
-	stats.CheckedAt, stats.FilesSeen = cache.CheckedAt, len(cache.Files)
+	stats.CheckedAt, stats.FilesSeen = now, len(cache.Files)
 	count := 0
 	for _, session := range cache.Files {
 		count += len(session.Events)
@@ -78,6 +89,11 @@ func loadUsage(sessions, db string, update bool, now time.Time) ([]usageEvent, s
 		}
 	}
 	return events, stats, nil
+}
+
+func hasConcurrentCache(path, root string) bool {
+	cache, _, err := readCache(path)
+	return err == nil && cache.Root == root
 }
 
 func readCache(path string) (usageCache, os.FileInfo, error) {
@@ -136,14 +152,17 @@ func writeCache(path string, original os.FileInfo, cache usageCache) error {
 	// Install a complete, private file only if the destination is still the
 	// cache we read. Never replace a file that appeared during the first scan.
 	if original == nil {
-		return os.Link(temp.Name(), path)
+		if err := os.Link(temp.Name(), path); !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		return fmt.Errorf("%w %s，请重试", errCacheChanged, path)
 	}
 	current, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
 	if !os.SameFile(original, current) || current.Size() != original.Size() || !current.ModTime().Equal(original.ModTime()) {
-		return fmt.Errorf("扫描期间缓存已被修改 %s，请重试", path)
+		return fmt.Errorf("%w %s，请重试", errCacheChanged, path)
 	}
 	return os.Rename(temp.Name(), path)
 }

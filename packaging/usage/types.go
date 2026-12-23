@@ -40,6 +40,7 @@ type row struct {
 	L2Saved            int64   `json:"l2Saved"`
 	L3Saved            int64   `json:"l3Saved"`
 	MeasuredRuns       int     `json:"measuredRuns"`
+	PendingRuns        int     `json:"pendingRuns,omitempty"`
 }
 
 // Only accounting data is cached. No prompt, tool text or response bodies.
@@ -62,6 +63,8 @@ type usageEvent struct {
 	PricedCache  bool    `json:",omitempty"`
 	CacheSavings float64 `json:",omitempty"`
 	DurationMS   int64   `json:",omitempty"`
+	RunID        int64   `json:",omitempty"`
+	Seq          int64   `json:",omitempty"`
 	StartedAt    int64   `json:",omitempty"`
 	L1Saved      int64   `json:",omitempty"`
 	L2Saved      int64   `json:",omitempty"`
