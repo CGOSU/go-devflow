@@ -16,15 +16,17 @@ trap 'rm -rf "$stage"' EXIT
 # overlay, so patch a private copy of the same module for both entry points.
 go mod download "$pig_module"
 pig_src=$(go list -mod=readonly -m -f '{{if not .Replace}}{{.Dir}}{{end}}' "$pig_module")
-if [ -z "$pig_src" ] || [ ! -f "packaging/pig-$required-handoff.patch" ]; then
+if [ -z "$pig_src" ] || [ ! -f "packaging/pig-handoff.patch" ]; then
     echo "请核对未替换的 PiG $required 模块及其交接补丁。" >&2
     exit 1
 fi
 pig_tree="$stage/PiG"
 cp -R "$pig_src" "$pig_tree"
 chmod -R u+w "$pig_tree"
-# The module archive omits the nested modules named by the checkout's go.work.
-mv "$pig_tree/go.work" "$stage/go.work.disabled"
+# The module archive omits nested modules referenced by the checkout's go.work.
+if [ -f "$pig_tree/go.work" ]; then
+    mv "$pig_tree/go.work" "$stage/go.work.disabled"
+fi
 pig_tree_git() {
     env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
         GIT_AUTHOR_DATE='2000-01-01T00:00:00Z' GIT_COMMITTER_DATE='2000-01-01T00:00:00Z' \
@@ -32,7 +34,11 @@ pig_tree_git() {
             -c core.hooksPath=/dev/null "$@"
 }
 pig_tree_git init -q --template=
-pig_tree_git apply --unidiff-zero - < "packaging/pig-$required-handoff.patch"
+# Require matching context even when reusing a patch for a new PiG release.
+if ! pig_tree_git apply --whitespace=error - < "packaging/pig-handoff.patch"; then
+    echo "PiG $required 交接补丁应用失败，请检查 packaging/pig-handoff.patch 与上游源码的差异。" >&2
+    exit 1
+fi
 
 if [ "${1:-}" = --dev ]; then
     shift
@@ -43,7 +49,7 @@ fi
 
 host=$("$pig_bin" version)
 printf '%s\n' "$host" | grep -Fxq "pig: ${required#v}" || {
-    echo "融合构建需要与 go.mod 一致的 PiG $required，请检查 PIG_BIN。" >&2
+    echo "融合构建需要与 go.mod 一致的 PiG ${required}，请检查 PIG_BIN。" >&2
     exit 1
 }
 mkdir -p "$stage/devflow" dist

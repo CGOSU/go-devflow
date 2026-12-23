@@ -1,0 +1,202 @@
+diff --git a/coding/extension/events.go b/coding/extension/events.go
+index 7c679e2..e88b4a3 100644
+--- a/coding/extension/events.go
++++ b/coding/extension/events.go
+@@ -113,6 +113,17 @@ type SessionBeforeForkResult struct {
+ // the sealed ToolCallEvent and ToolResultEvent unions, whose variants implement it as well.
+ type ExtensionEvent interface{ extensionEvent() }
+ 
++// SessionBeforeContinueEvent is a lightweight cancellable checkpoint. No
++// transcript is copied across the extension bridge on each tool batch.
++type SessionBeforeContinueEvent struct {
++	Type        string   `json:"type"`
++	Percent     *float64 `json:"percent,omitempty"`
++	Threshold   bool     `json:"threshold"`
++	ToolResults int      `json:"toolResults"`
++}
++
++func (SessionBeforeContinueEvent) extensionEvent() {}
++
+ // SessionBeforeCompactEvent: upstream types.ts SessionBeforeCompactEvent.
+ //
+ // Signal carries the upstream AbortSignal through Go's context.Context.
+diff --git a/coding/extension/host/inproc/runner.go b/coding/extension/host/inproc/runner.go
+index bc8e9d2..52d5936 100644
+--- a/coding/extension/host/inproc/runner.go
++++ b/coding/extension/host/inproc/runner.go
+@@ -3168,7 +3168,8 @@ func readEventType(event any) (string, error) {
+ // upstream: runner.ts:664-672 (isSessionBeforeEvent)
+ func isSessionBeforeEvent(event any) bool {
+ 	switch event.(type) {
+-	case extension.SessionBeforeSwitchEvent, *extension.SessionBeforeSwitchEvent,
++	case extension.SessionBeforeContinueEvent, *extension.SessionBeforeContinueEvent,
++		extension.SessionBeforeSwitchEvent, *extension.SessionBeforeSwitchEvent,
+ 		extension.SessionBeforeForkEvent, *extension.SessionBeforeForkEvent,
+ 		extension.SessionBeforeCompactEvent, *extension.SessionBeforeCompactEvent,
+ 		extension.SessionBeforeTreeEvent, *extension.SessionBeforeTreeEvent:
+diff --git a/coding/extension/host/subprocess/host.go b/coding/extension/host/subprocess/host.go
+index 1d8e2a0..1b04118 100644
+--- a/coding/extension/host/subprocess/host.go
++++ b/coding/extension/host/subprocess/host.go
+@@ -1190,7 +1190,9 @@ func (h *Host) hostInfoValue() (string, bool) {
+ 		PackageDir    string     `json:"packageDir,omitempty"`
+ 		Shell         *ShellInfo `json:"shell,omitempty"`
+ 		Version       string     `json:"version"`
+-	}{AgentDir: h.hostInfo.AgentDir, ConfigDirName: h.hostInfo.ConfigDirName, PackageDir: h.hostInfo.PackageDir, Version: h.hostInfo.Version}
++		SettledSessionSwitch bool `json:"settledSessionSwitch"`
++		WorkflowCheckpoint   bool `json:"workflowCheckpoint"`
++	}{AgentDir: h.hostInfo.AgentDir, ConfigDirName: h.hostInfo.ConfigDirName, PackageDir: h.hostInfo.PackageDir, Version: h.hostInfo.Version, SettledSessionSwitch: true, WorkflowCheckpoint: true}
+ 	if h.hostInfo.Shell != nil {
+ 		wire.Shell = h.hostInfo.Shell()
+ 	}
+diff --git a/coding/session_boundaries.go b/coding/session_boundaries.go
+index e6b0eec..b77b658 100644
+--- a/coding/session_boundaries.go
++++ b/coding/session_boundaries.go
+@@ -38,6 +38,12 @@ func (s *Session) installAgentBoundaryHooks() {
+ 		if decision != nil && decision.Action == agent.AgentTurnEnd {
+ 			return decision, nil
+ 		}
++		if !continued && decision == nil && s.yieldForHandoff(ctx, turn) {
++			// handlePostAgentRun must not compact the outgoing session. Only
++			// consume this turn's check, never disable compaction globally.
++			s.lastAssistantMessage = nil
++			return &agent.AgentTurnDecision{Action: agent.AgentTurnEnd}, nil
++		}
+ 		if continued || decision != nil && decision.Action == agent.AgentTurnContinue {
+ 			return &agent.AgentTurnDecision{Action: agent.AgentTurnContinue}, nil
+ 		}
+@@ -45,6 +51,34 @@ func (s *Session) installAgentBoundaryHooks() {
+ 	})
+ }
+ 
++// Both the assistant message and the entire tool batch are now persisted.
++// This precedes prepareNextTurn (in-run compaction) and the post-run check.
++func (s *Session) yieldForHandoff(ctx context.Context, turn agent.AgentTurnContext) bool {
++	const kind = "devflow_before_continue"
++	runner := s.currentRunner()
++	if runner == nil || !runner.HasHandlers(kind) || s.agentRunAborted(ctx) || s.agent.HasQueuedMessages() ||
++		turn.Message == nil || (turn.Message.StopReason != ai.StopReasonToolUse && turn.Message.StopReason != ai.StopReasonStop) {
++		return false
++	}
++	usage := s.ContextUsage()
++	if usage == nil {
++		return false
++	}
++	event := extension.SessionBeforeContinueEvent{Type: kind, Percent: usage.Percent, ToolResults: len(turn.ToolResults)}
++	if settings, err := s.compactionSettings(); err == nil {
++		// Include large trailing tool results even if the last reported
++		// model usage alone would still be below the threshold.
++		if usage.Tokens != nil {
++			event.Threshold = compaction.ShouldCompact(*usage.Tokens, usage.ContextWindow, settings)
++		} else if model := s.limitsModel(); model != nil {
++			event.Threshold, _ = s.exceedsCompactionThreshold(model, s.inner.Load().BuildSessionProjectionView())
++		}
++	}
++	s.endEventTask()
++	result, err := runner.Emit(ctx, event)
++	return err == nil && beforeResultCancelled(result) && !s.agentRunAborted(ctx) && !s.agent.HasQueuedMessages()
++}
++
+ // handleAgentEvent is the Session's awaited Agent subscription. Queue consumption notifies listeners before message_start handlers. Synthetic failed turns have no FinishTurn dispatch, so their boundary runs here before public listeners.
+ func (s *Session) handleAgentEvent(ctx context.Context, event agent.AgentEvent) error {
+ 	s.agentEventHold.wait()
+diff --git a/coding/session_prompt.go b/coding/session_prompt.go
+index a1d94e2..8fb5af7 100644
+--- a/coding/session_prompt.go
++++ b/coding/session_prompt.go
+@@ -310,7 +310,21 @@ func (s *Session) SendExtensionUserMessageStaged(content any, options *extension
+ 	if options != nil {
+ 		after = options.AfterRun
+ 	}
+-	if s.deferSettledAction(func() { s.reportRuntimeErrorAfter(after, "send_user_message", s.Prompt(ctx, text, &opts)) }) {
++	if s.deferSettledAction(func() {
++		// A deferred command can replace its own session. Closing that
++		// session cancels its background context and joins its runs, so
++		// neither the command nor setup can belong to the outgoing run.
++		if opts.ExpandPromptTemplates != nil && *opts.ExpandPromptTemplates && strings.HasPrefix(text, "/") {
++			name, args, _ := strings.Cut(text[1:], " ")
++			if runner := s.currentRunner(); runner != nil {
++				if _, ok := runner.Command(name); ok {
++					go runner.ExecuteCommand(context.WithoutCancel(ctx), name, args)
++					return
++				}
++			}
++		}
++		s.reportRuntimeErrorAfter(after, "send_user_message", s.Prompt(ctx, text, &opts))
++	}) {
+ 		return nil
+ 	}
+ 	if stage == nil {
+diff --git a/internal/codingagent/interactive_extensions.go b/internal/codingagent/interactive_extensions.go
+index 66ac6c6..18bd5c9 100644
+--- a/internal/codingagent/interactive_extensions.go
++++ b/internal/codingagent/interactive_extensions.go
+@@ -27,11 +27,11 @@ import (
+ )
+ 
+ func (m *InteractiveMode) deliverUserMessage(content any, deliverAs extension.DeliverAs) error {
+-	return m.deliverUserMessageAfter(content, deliverAs, nil)
++	return m.deliverUserMessageAfter(content, deliverAs, nil, nil)
+ }
+ 
+ // deliverUserMessageAfter is deliverUserMessage for a send whose caller asked to make the refusal's report when the sending code's run ends (subprocess.SendUserMessageOptions.AfterRun).
+-func (m *InteractiveMode) deliverUserMessageAfter(content any, deliverAs extension.DeliverAs, after func(report func())) error {
++func (m *InteractiveMode) deliverUserMessageAfter(content any, deliverAs extension.DeliverAs, after func(report func()), expandTemplates *bool) error {
+ 	parsed, err := subprocessUserContent(content)
+ 	if err != nil {
+ 		return fmt.Errorf("sendUserMessage: %w", err)
+@@ -80,11 +80,16 @@ func (m *InteractiveMode) deliverUserMessageAfter(content any, deliverAs extensi
+ 		if m.agent == nil {
+ 			return
+ 		}
+-		// Upstream sendUserMessage is prompt() with source "extension" and
+-		// no command dispatch or template expansion. A run that started
+-		// after the check above receives an unspecified delivery as a
+-		// follow-up.
+-		m.promptUserInput(m.runCtx, text, images, deliverAs != extension.DeliverAsSteer, extension.InputSourceExtension, false)
++		// Match Session.Prompt: only registered extension commands, never
++		// interactive built-ins or shell shortcuts, are eligible here.
++		expand := expandTemplates != nil && *expandTemplates
++		if expand && m.isExtensionCommand(text) {
++			name, args := parseSlashLine(text)
++			m.startExtensionCommand(m.newRunner, name, args)
++			m.takeStartedCommand() // sendUserMessage does not await the command.
++			return
++		}
++		m.promptUserInput(m.runCtx, text, images, deliverAs != extension.DeliverAsSteer, extension.InputSourceExtension, expand)
+ 	})
+ }
+ 
+@@ -270,11 +275,10 @@ func (m *InteractiveMode) wireInprocContextActions() {
+ 				return m.opts.SettingsManager.ExtensionSettings()
+ 			},
+ 			SendUserMessage: func(content any, opts *extension.SendUserMessageOptions) error {
+-				var deliverAs extension.DeliverAs
+-				if opts != nil {
+-					deliverAs = opts.DeliverAs
++				if opts == nil {
++					return m.deliverUserMessage(content, "")
+ 				}
+-				return m.deliverUserMessage(content, deliverAs)
++				return m.deliverUserMessageAfter(content, opts.DeliverAs, opts.AfterRun, opts.ExpandPromptTemplates)
+ 			},
+ 			// upstream: agent-session.ts:3416-3426 (_bindExtensionCore sendMessage). The routing is the one the wire sendMessage action runs.
+ 			SendMessage: func(msg extension.CustomMessageRef, opts *extension.SendMessageOptions) error {
+@@ -723,11 +727,13 @@ func (m *InteractiveMode) wireSubprocessHostCallbacks() func() {
+ 		return nil
+ 	})
+ 	b.SetHostAction("sendUserMessage", func(content any, opts subprocess.SendUserMessageOptions) error {
+-		deliver := func() { _ = m.deliverUserMessageAfter(content, extension.DeliverAs(opts.DeliverAs), opts.AfterRun) }
+-		if m.deferSettledAction(deliver) {
++		deliver := func() error {
++			return m.deliverUserMessageAfter(content, extension.DeliverAs(opts.DeliverAs), opts.AfterRun, opts.ExpandPromptTemplates)
++		}
++		if m.deferSettledAction(func() { _ = deliver() }) {
+ 			return nil
+ 		}
+-		return m.deliverUserMessageAfter(content, extension.DeliverAs(opts.DeliverAs), opts.AfterRun)
++		return deliver()
+ 	})
+ 	BindAppendEntryAction(b, func() (*Session, error) {
+ 		if m.currentSession() == nil {

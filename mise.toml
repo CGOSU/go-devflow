@@ -14,6 +14,10 @@ run = "packaging/build.sh --dev"
 description = "构建独立融合发行包及 SHA-256 校验文件"
 run = "packaging/build.sh"
 
+[tasks.upgrade]
+description = "同步 PiG 官方稳定版，验证自动交接后备份并替换融合版"
+run = "GOFLAGS=' ' GOWORK=off go -C packaging/upgrade run -mod=readonly ."
+
 [tasks.fmt]
 hide = true
 run = "sh packaging/go-tasks.sh fmt"
