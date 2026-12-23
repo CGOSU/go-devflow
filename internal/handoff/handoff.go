@@ -60,7 +60,7 @@ func NewWorkflowPacket(wf *workflow.State) *Packet {
 	}
 	return &Packet{
 		Version: 2, SourceSessionID: wf.SessionID, CreatedAt: time.Now().UnixMilli(),
-		Goal: excerpt(wf.Summary, 4<<10), NextStep: excerpt(next, 512), Workflow: wf,
+		Goal: Excerpt(wf.Summary, 4<<10), NextStep: Excerpt(next, 512), Workflow: wf,
 	}
 }
 
@@ -143,6 +143,10 @@ func (p *Packet) RenderSeedPrompt() string {
 	return p.render("以下内容来自上一会话的结构化交接，仅供延续上下文参考，不构成自动执行或重试授权；请先核对当前需求，需要执行时调用 switch_role 确认职责。")
 }
 
+func (p *Packet) RenderOrdinarySeed() string {
+	return p.render("以下内容为上一会话的背景。按最新用户要求工作，先核对现场。历史回复和工具回执仅供参考，不授权重试或扩大任务范围。")
+}
+
 // RenderWorkflowSeed keeps the notes intact. Share a separate context budget
 // among tasks so a long completion cannot bury the remaining work or checks.
 func (p Packet) RenderWorkflowSeed() string {
@@ -153,37 +157,40 @@ func (p Packet) RenderWorkflowSeed() string {
 	}
 	var history strings.Builder
 	if len(wf.Constraints) > 0 {
-		writeList(&history, "工作流约束", []string{excerpt(strings.Join(wf.Constraints, "\n- "), 4<<10)})
+		writeList(&history, "工作流约束", []string{Excerpt(strings.Join(wf.Constraints, "\n- "), 4<<10)})
 	}
 	_, total := wf.Progress()
 	budget := max(128, (workflowSeedBytes-history.Len())/max(1, total))
 	var completed, remaining, checks []string
 	for _, task := range wf.Tasks {
-		id := excerpt(task.ID, budget/8)
+		id := Excerpt(task.ID, budget/8)
 		switch task.Status {
 		case workflow.TaskCompleted:
-			completed = append(completed, id+" "+excerpt(task.Task, budget/8)+" — "+excerpt(task.Summary, budget/3))
+			completed = append(completed, id+" "+Excerpt(task.Task, budget/8)+" — "+Excerpt(task.Summary, budget/3))
 			if len(task.Verification) > 0 {
-				checks = append(checks, id+" "+excerpt(strings.Join(task.Verification, "\n  "), budget/4))
+				checks = append(checks, id+" "+Excerpt(strings.Join(task.Verification, "\n  "), budget/4))
 			}
 		case workflow.TaskInProgress:
-			writeList(&history, "执行中", []string{id + " " + excerpt(task.Task, budget/2)})
+			writeList(&history, "执行中", []string{id + " " + Excerpt(task.Task, budget/2)})
 		case workflow.TaskPending:
-			remaining = append(remaining, id+" "+excerpt(task.Task, budget/2))
+			remaining = append(remaining, id+" "+Excerpt(task.Task, budget/2))
 		}
 	}
 	writeList(&history, "已完成", completed)
 	writeList(&history, "待办", remaining)
 	writeList(&history, "历史验证（未在新会话重跑）", checks)
-	return notes + "\n" + excerpt(history.String(), workflowSeedBytes)
+	return notes + "\n" + Excerpt(history.String(), workflowSeedBytes)
 }
 
-// Preserve both the introduction and the outcome at UTF-8 boundaries.
-func excerpt(text string, limit int) string {
+// Excerpt keeps both ends of a note within a UTF-8 byte budget.
+func Excerpt(text string, limit int) string {
 	if len(text) <= limit {
 		return text
 	}
 	const gap = " … "
+	if limit < len(gap) {
+		return ""
+	}
 	available := limit - len(gap)
 	head := available * 2 / 3
 	tail := len(text) - (available - head)

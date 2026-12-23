@@ -30,6 +30,7 @@ type workflowHandoff struct {
 	yielded    bool // the host ended this turn before its compaction check
 	direct     bool // retry/resume already has a command context
 	checkpoint taskCheckpoint
+	ordinary   *ordinaryTransfer
 }
 
 // Stock PiG 0.9.5 either routes the deferred command to the model (TUI)
@@ -65,6 +66,10 @@ func (c *controller) readyToTransferLocked(h *workflowHandoff) bool {
 	}
 	if !h.direct && c.lastAssistantStop != "stop" && !(h.yielded && c.lastAssistantStop == "toolUse") {
 		return false
+	}
+	if t := h.ordinary; t != nil {
+		return h.yielded && c.ordinaryAllowedLocked() && t.Packet.Role == c.activeRole &&
+			t.Continue == (c.lastAssistantStop == "toolUse")
 	}
 	if h.checkpoint.TaskID != "" {
 		return h.yielded && h.checkpoint.matches(h.wf) && c.activeRole == h.wf.CurrentTask().Role
@@ -185,7 +190,7 @@ func (c *controller) queueAutoHandoff(ctx sdk.Context, wf *workflow.State, compa
 		return true
 	}
 	h.compact = compact
-	explicit := h.packet != nil
+	explicit := h.packet != nil || h.ordinary != nil
 	c.mu.Unlock()
 
 	if !explicit && !compact && !highContextUsage(ctx, wf) {
@@ -215,7 +220,16 @@ func (c *controller) runAutoHandoff(ctx sdk.Context, token string, command bool)
 	}
 	sid, err := ctx.GetSessionID()
 	h := c.takeAutoHandoff(token)
-	if h == nil || err != nil || sid == "" || h.wf.SessionID != sid {
+	if h == nil || err != nil || sid == "" {
+		return
+	}
+	if h.ordinary != nil {
+		if h.ordinary.Packet.SourceSessionID == sid {
+			c.switchOrdinary(ctx, h, command)
+		}
+		return
+	}
+	if h.wf == nil || h.wf.SessionID != sid {
 		return
 	}
 	keepSession := func(reason string) {

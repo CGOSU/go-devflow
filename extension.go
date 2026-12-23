@@ -46,6 +46,7 @@ type controller struct {
 	canAutoHandoff      bool
 	canCheckpoint       bool
 	checkpoint          taskCheckpoint
+	ordinary            ordinarySession
 	autoHandoff         *workflowHandoff
 	transferred         *workflow.State // inactive snapshot from an outgoing branch
 	obs                 *sol.Archive
@@ -137,6 +138,7 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		c.handoffPkg = nil
 		c.autoHandoff = nil
 		c.checkpoint = taskCheckpoint{}
+		c.ordinary = ordinarySession{}
 		c.transferred = nil
 		c.draft = nil
 		c.roleRecoveryPending = false
@@ -192,6 +194,9 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		c.lastAssistantStop = ""
 		c.activeTools = map[string]bool{}
 		prior := c.checkpoint.elapsed(c.wf)
+		if !c.wf.Active() {
+			prior = c.ordinary.begin()
+		}
 		c.mu.Unlock()
 		c.savings.beginTurn()
 		c.bar.begin(ctx, c.statusRoleLabel(), c.statusModelLabel(ctx), c.statusProgressLabel(), prior)
@@ -715,6 +720,7 @@ func (c *controller) statusSummary(ctx sdk.Context) string {
 		lines = append(lines, "跨会话交接：已就绪（运行 /devflow fresh 确认并切换新会话）")
 	} else if c.canCheckpoint {
 		lines = append(lines, fmt.Sprintf("工作流自动交接：已启用（待派发 ≥ %d%%，执行中 ≥ %d%%，压缩前检查点优先，支持工具主动交接）", dispatchHandoffPercent, checkpointHandoffPercent))
+		lines = append(lines, fmt.Sprintf("普通会话自动交接：已启用（答复后 ≥ %d%%，工具批次结束 ≥ %d%%，压缩前优先）", dispatchHandoffPercent, checkpointHandoffPercent))
 	} else if c.canAutoHandoff {
 		lines = append(lines, fmt.Sprintf("工作流自动交接：已启用（待派发 ≥ %d%% 或工具主动交接）", dispatchHandoffPercent))
 	} else {
@@ -804,11 +810,7 @@ type roleDraft struct {
 }
 
 // branchCustomEntries returns decoded custom entries belonging to the active session branch.
-func branchCustomEntries(ctx sdk.Context) ([]customBranchEntry, bool) {
-	branch, err := ctx.GetBranch()
-	if err != nil {
-		return nil, false
-	}
+func branchCustomEntries(ctx sdk.Context, branch []sdk.BranchEntry) ([]customBranchEntry, bool) {
 	entries, err := ctx.GetEntries()
 	if err != nil {
 		return nil, false
@@ -828,6 +830,7 @@ func branchCustomEntries(ctx sdk.Context) ([]customBranchEntry, bool) {
 	for _, raw := range entries {
 		var hdr struct {
 			ID         string          `json:"id"`
+			ParentID   string          `json:"parentId"`
 			Type       string          `json:"type"`
 			CustomType string          `json:"customType"`
 			Data       json.RawMessage `json:"data"`
@@ -836,7 +839,7 @@ func branchCustomEntries(ctx sdk.Context) ([]customBranchEntry, bool) {
 			continue
 		}
 		if idx, ok := onBranch[hdr.ID]; ok {
-			ordered[idx] = customBranchEntry{ID: hdr.ID, CustomType: hdr.CustomType, Data: hdr.Data}
+			ordered[idx] = customBranchEntry{ID: hdr.ID, ParentID: hdr.ParentID, CustomType: hdr.CustomType, Data: hdr.Data}
 			present[idx] = true
 		}
 	}
@@ -851,6 +854,7 @@ func branchCustomEntries(ctx sdk.Context) ([]customBranchEntry, bool) {
 
 type customBranchEntry struct {
 	ID         string
+	ParentID   string
 	CustomType string
 	Data       json.RawMessage
 }

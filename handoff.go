@@ -191,10 +191,6 @@ func (c *controller) runFreshHandoff(ctx sdk.Context) error {
 }
 
 func handoffOptions(ctx sdk.Context, pkg *handoff.Packet, automatic bool, checkpoint taskCheckpoint) map[string]any {
-	opts := map[string]any{}
-	if file, err := ctx.GetSessionFile(); err == nil && file != nil && *file != "" {
-		opts["parentSession"] = *file
-	}
 	var seedText string
 	entryType := entryWorkflow
 	if automatic {
@@ -207,14 +203,7 @@ func handoffOptions(ctx sdk.Context, pkg *handoff.Packet, automatic bool, checkp
 		seedText = pkg.RenderSeedPrompt()
 	}
 	carriedWF := pkg.Workflow.Clone()
-	opts["setup"] = sdk.SetupFunc(func(sm sdk.SetupSessionManager) error {
-		if _, err := sm.AppendMessage(map[string]any{
-			"role":      "user",
-			"content":   seedText,
-			"timestamp": time.Now().UnixMilli(),
-		}); err != nil {
-			return err
-		}
+	return seededSession(ctx, seedText, func(sm sdk.SetupSessionManager, _ string) error {
 		if carriedWF != nil {
 			if checkpoint.TaskID != "" {
 				if _, err := sm.AppendCustomEntry(entryCheckpoint, checkpoint); err != nil {
@@ -228,6 +217,23 @@ func handoffOptions(ctx sdk.Context, pkg *handoff.Packet, automatic bool, checkp
 		}
 		return nil
 	})
+}
 
+func seededSession(ctx sdk.Context, seedText string, setup func(sdk.SetupSessionManager, string) error) map[string]any {
+	opts := map[string]any{}
+	if file, err := ctx.GetSessionFile(); err == nil && file != nil && *file != "" {
+		opts["parentSession"] = *file
+	}
+	opts["setup"] = sdk.SetupFunc(func(sm sdk.SetupSessionManager) error {
+		seedID, err := sm.AppendMessage(map[string]any{
+			"role":      "user",
+			"content":   seedText,
+			"timestamp": time.Now().UnixMilli(),
+		})
+		if err != nil {
+			return err
+		}
+		return setup(sm, seedID)
+	})
 	return opts
 }

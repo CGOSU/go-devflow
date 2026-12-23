@@ -44,6 +44,9 @@ func (c *controller) saveTaskTime(d time.Duration) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if h := c.autoHandoff; h != nil && h.ordinary != nil && h.ordinary.Continue {
+		h.ordinary.ElapsedMS = d.Milliseconds()
+	}
 	if p := c.progressLocked(); p != nil {
 		p.ElapsedMS = d.Milliseconds()
 		// beforeContinue copied the checkpoint before agent_end froze the timer.
@@ -87,6 +90,10 @@ func (c *controller) observeProgressLocked(message map[string]any) {
 	if message["role"] != "assistant" && message["role"] != "user" {
 		return
 	}
+	if c.canCheckpoint && !c.wf.Active() {
+		c.ordinary.observe(message)
+		return
+	}
 	p := c.progressLocked()
 	if p == nil {
 		return
@@ -113,10 +120,18 @@ var outputFileHint = regexp.MustCompile(`[>]{1,2}[ \t]*([[:alnum:]_./-]+)[ \t]*$
 func (c *controller) recordToolProgress(name, callID string, input map[string]any, failed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.ordinary.active && !c.wf.Active() {
+		c.ordinary.progress.tool(name, callID, input, failed)
+		return
+	}
 	p := c.progressLocked()
 	if p == nil || name == "" {
 		return
 	}
+	p.add(toolProgressLine(name, callID, input, failed))
+}
+
+func toolProgressLine(name, callID string, input map[string]any, failed bool) string {
 	status := "已返回"
 	if failed {
 		status = "报错，需核对副作用"
@@ -132,7 +147,7 @@ func (c *controller) recordToolProgress(name, callID string, input map[string]an
 	if callID != "" {
 		status += " · " + progressText(callID, 128)
 	}
-	p.add(name + " · " + status)
+	return name + " · " + status
 }
 
 func (p taskCheckpoint) render() string {
@@ -148,14 +163,18 @@ func (p taskCheckpoint) render() string {
 func (c *controller) beforeContinue(ctx sdk.Context, ev map[string]any) (any, error) {
 	threshold, _ := ev["threshold"].(bool)
 	percent, _ := ev["percent"].(float64)
+	count := number(ev["toolResults"])
+	toolsFinished := count != nil && *count > 0
 	c.mu.Lock()
 	wf := c.wf
 	due := handoffDue(wf, percent, threshold)
+	if !wf.Active() {
+		due = c.ordinaryDueLocked(percent, threshold, toolsFinished)
+	}
 	c.mu.Unlock()
 	if !due {
 		return nil, nil
 	}
-	count := number(ev["toolResults"])
 	trusted, err := ctx.IsProjectTrusted()
 	if err != nil || !trusted {
 		return nil, nil
@@ -170,7 +189,7 @@ func (c *controller) beforeContinue(ctx sdk.Context, ev map[string]any) (any, er
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// The workflow may have changed while checking trust and pending input.
-	if c.wf != wf || !c.armCheckpointLocked(sid, count != nil && *count > 0) {
+	if c.wf != wf || !c.armCheckpointLocked(sid, toolsFinished) {
 		return nil, nil
 	}
 	return map[string]any{"cancel": true}, nil
@@ -178,9 +197,15 @@ func (c *controller) beforeContinue(ctx sdk.Context, ev map[string]any) (any, er
 
 func (c *controller) armCheckpointLocked(sid string, toolsFinished bool) bool {
 	wf := c.wf
-	if !c.canCheckpoint || !c.agentActive || wf == nil || wf.SessionID != sid || wf.Status != workflow.StatusRunning ||
+	if !c.canCheckpoint || !c.agentActive || sid == "" ||
 		c.userStopRequested || c.roleRecoveryPending || len(c.activeTools) > 0 || wf.HasUnknownOutcome() ||
 		(c.lastAssistantStop != "stop" && c.lastAssistantStop != "toolUse") {
+		return false
+	}
+	if !wf.Active() {
+		return c.armOrdinaryLocked(sid, toolsFinished)
+	}
+	if wf.SessionID != sid || wf.Status != workflow.StatusRunning {
 		return false
 	}
 	h := &workflowHandoff{wf: wf, yielded: true}

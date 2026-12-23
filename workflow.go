@@ -332,6 +332,9 @@ func (c *controller) onAgentSettled(ctx sdk.Context, ev map[string]any) (any, er
 	c.mu.Unlock()
 
 	if !wf.Active() {
+		if yielded && !stopped && !abnormal && !recovery {
+			c.queueAutoHandoff(ctx, expected, false)
+		}
 		return nil, nil
 	}
 

@@ -184,6 +184,7 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) *workflow.St
 	c.agentActive = false
 	c.lastAssistantStop = ""
 	c.checkpoint = taskCheckpoint{}
+	c.ordinary = ordinarySession{}
 	c.wf = nil
 	c.handoffPkg = nil
 	c.autoHandoff = nil
@@ -197,7 +198,8 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) *workflow.St
 	c.loops.Reset()
 	c.mu.Unlock()
 
-	entries, hasConversation := branchCustomEntries(ctx)
+	branch, _ := ctx.GetBranch()
+	entries, hasConversation := branchCustomEntries(ctx, branch)
 	sid, _ := ctx.GetSessionID()
 	c.restoreObservations(ctx, sid)
 
@@ -281,7 +283,12 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) *workflow.St
 		_ = ctx.AppendEntry(entryRecovery, recoveryEntryData{Status: "pending", Reason: reason})
 	}
 
+	var history ordinaryProgress
+	if c.canCheckpoint && reason != "new" && !restoredWF.Active() && transferred == nil {
+		history = ordinaryHistory(branch, entries, sid)
+	}
 	c.mu.Lock()
+	c.ordinary.progress = history
 	c.activeRole = restoredRole
 	c.wf = restoredWF
 	c.transferred = transferred
@@ -298,6 +305,10 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) *workflow.St
 	if freshTransfer && (liveCheckpoint || restoredWF.NextReadyTask() != nil) {
 		return restoredWF
 	}
+	if reason == "new" && c.canCheckpoint && restoredWF == nil && !restoredStop && !restoredRecovery &&
+		len(entries) == 1 && entries[0].CustomType == entryOrdinaryReceived {
+		c.receiveOrdinary(ctx, sid, entries[0])
+	}
 	return nil
 }
 
@@ -310,6 +321,7 @@ func (c *controller) persistWorkflow(ctx sdk.Context, wf *workflow.State) error 
 	}
 	c.mu.Lock()
 	c.wf = wf
+	c.ordinary = ordinarySession{}
 	if !c.checkpoint.matches(wf) {
 		c.checkpoint = taskCheckpoint{}
 	}
