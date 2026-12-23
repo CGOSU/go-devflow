@@ -7,6 +7,41 @@ import (
 	"devflow/internal/workflow"
 )
 
+func TestHandoffThresholds(t *testing.T) {
+	ready := readyWorkflow(t)
+	running := ready.Clone()
+	if _, ok := running.StartNext(); !ok {
+		t.Fatal("expected a running task")
+	}
+	for _, tt := range []struct {
+		percent       float64
+		compactionDue bool
+		wantReady     bool
+		wantRunning   bool
+	}{
+		{70, false, false, false},
+		{79.99, false, false, false},
+		{80, false, true, false},
+		{84.99, false, true, false},
+		{85, false, true, true},
+		{0, true, true, true}, // The host can detect compaction even without a percentage.
+		{81, true, true, true},
+	} {
+		if got := handoffDue(ready, tt.percent, tt.compactionDue); got != tt.wantReady {
+			t.Errorf("pending at %.2f%%, compaction=%t: handoff=%t", tt.percent, tt.compactionDue, got)
+		}
+		if got := handoffDue(running, tt.percent, tt.compactionDue); got != tt.wantRunning {
+			t.Errorf("running at %.2f%%, compaction=%t: handoff=%t", tt.percent, tt.compactionDue, got)
+		}
+	}
+	for _, status := range []string{workflow.StatusPaused, workflow.StatusCompleted, workflow.StatusCancelled, workflow.StatusReplanning} {
+		running.Status = status
+		if handoffDue(running, 100, true) {
+			t.Errorf("unexpected handoff for %s workflow", status)
+		}
+	}
+}
+
 func TestAutomaticTransferRequiresLiveReadyQueue(t *testing.T) {
 	for _, tt := range []struct {
 		name   string

@@ -23,13 +23,13 @@ func TestFusedTUIAutoHandoff(t *testing.T) {
 	t.Run("between-tasks", func(t *testing.T) {
 		dir := t.TempDir()
 		setAgentSettings(t, dir, `{"compaction":{"enabled":false}}`)
-		srv := startAutoHandoffLLM(t, handoffCase{promptTokens: 30000, wantNew: true})
+		srv := startAutoHandoffLLM(t, handoffCase{promptTokens: 27000, atComplete: true, wantNew: true})
 		runTUIHandoff(t, bin, expect, dir, srv.URL)
 	})
 	t.Run("mid-task", func(t *testing.T) {
 		dir := t.TempDir()
 		setAgentSettings(t, dir, `{"compaction":{"enabled":true,"keepRecentTokens":512,"reserveTokens":4096}}`)
-		srv := startCheckpointLLM(t, 31000)
+		srv := startCheckpointLLM(t, 28000)
 		runTUIHandoff(t, bin, expect, dir, srv.URL)
 	})
 }

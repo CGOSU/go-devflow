@@ -124,7 +124,11 @@ func (p taskCheckpoint) render() string {
 func (c *controller) beforeContinue(ctx sdk.Context, ev map[string]any) (any, error) {
 	threshold, _ := ev["threshold"].(bool)
 	percent, _ := ev["percent"].(float64)
-	if !threshold && percent < autoWindowPercent {
+	c.mu.Lock()
+	wf := c.wf
+	due := handoffDue(wf, percent, threshold)
+	c.mu.Unlock()
+	if !due {
 		return nil, nil
 	}
 	count := number(ev["toolResults"])
@@ -141,7 +145,8 @@ func (c *controller) beforeContinue(ctx sdk.Context, ev map[string]any) (any, er
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.armCheckpointLocked(sid, count != nil && *count > 0) {
+	// The workflow may have changed while checking trust and pending input.
+	if c.wf != wf || !c.armCheckpointLocked(sid, count != nil && *count > 0) {
 		return nil, nil
 	}
 	return map[string]any{"cancel": true}, nil

@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	autoCommand       = "/devflow _handoff "
-	autoWindowPercent = 70
-	entryAutoWorkflow = "devflow.workflow.received.v2"
-	entryTransferred  = "devflow.workflow.transferred.v2"
+	autoCommand              = "/devflow _handoff "
+	dispatchHandoffPercent   = 80
+	checkpointHandoffPercent = 85
+	entryAutoWorkflow        = "devflow.workflow.received.v2"
+	entryTransferred         = "devflow.workflow.transferred.v2"
 )
 
 // Only live events and explicit dispatch commands can request a switch.
@@ -96,12 +97,27 @@ func canSwitchSession(ctx sdk.Context) bool {
 	return err == nil && !pending
 }
 
-func highContextUsage(ctx sdk.Context) bool {
+// Prefer a task boundary. A pending host compaction takes precedence over
+// both percentages, but never bypasses the safety checks for a transfer.
+func handoffDue(wf *workflow.State, percent float64, compactionDue bool) bool {
+	if wf == nil || wf.Status != workflow.StatusRunning {
+		return false
+	}
+	if compactionDue {
+		return true
+	}
+	if wf.CurrentTaskID != "" {
+		return percent >= checkpointHandoffPercent
+	}
+	return percent >= dispatchHandoffPercent
+}
+
+func highContextUsage(ctx sdk.Context, wf *workflow.State) bool {
 	usage, err := ctx.GetContextUsage()
 	if err != nil || usage == nil {
 		return false
 	}
-	if usage.Percent != nil && *usage.Percent >= autoWindowPercent {
+	if usage.Percent != nil && handoffDue(wf, *usage.Percent, false) {
 		return true
 	}
 	if usage.Tokens == nil || usage.ContextWindow <= 0 {
@@ -140,7 +156,7 @@ func thresholdDue(tokens, window int, cfg map[string]any, model string) bool {
 // Retry/resume have already been authorized by the user. They do not pass
 // through agent_settled, and can replace the session directly before dispatch.
 func (c *controller) dispatchFromCommand(ctx sdk.Context, wf *workflow.State) {
-	if c.canAutoHandoff && wf.NextReadyTask() != nil && highContextUsage(ctx) && canSwitchSession(ctx) {
+	if c.canAutoHandoff && wf.NextReadyTask() != nil && highContextUsage(ctx, wf) && canSwitchSession(ctx) {
 		c.mu.Lock()
 		h := &workflowHandoff{wf: wf, token: rand.Text(), direct: true, compact: c.roleRecoveryPending}
 		if !c.userStopRequested && !c.agentActive && len(c.activeTools) == 0 && c.wf == wf && !wf.HasUnknownOutcome() {
@@ -172,7 +188,7 @@ func (c *controller) queueAutoHandoff(ctx sdk.Context, wf *workflow.State, compa
 	explicit := h.packet != nil
 	c.mu.Unlock()
 
-	if !explicit && !compact && !highContextUsage(ctx) {
+	if !explicit && !compact && !highContextUsage(ctx, wf) {
 		return false
 	}
 	if !canSwitchSession(ctx) {

@@ -69,7 +69,7 @@ func TestCheckpointBeforeCompaction(t *testing.T) {
 		name            string
 		tokens, reserve int
 	}{
-		{"usage", 24000, 4096},
+		{"usage", 28000, 4096}, // 85.4%, below the host's 87.5% threshold.
 		{"host-threshold", 20000, 16384},
 		{"both", 31000, 4096},
 	} {
@@ -111,7 +111,7 @@ func TestHandoffBeforeRedispatch(t *testing.T) {
 				case 4:
 					return tc("block", "task_workflow", `{"action":"block","taskId":"T1","reason":"等待输入"}`)
 				case 5:
-					return sseReply{Text: "任务暂停", PromptTokens: 25000}
+					return sseReply{Text: "任务暂停", PromptTokens: 27000}
 				case 6:
 					messages := fmt.Sprint(req.Messages)
 					if !strings.Contains(messages, "任务派发 · T1") || !strings.Contains(messages, "DevFlow 跨会话交接背景") || strings.Contains(messages, "OLD_PLAN_MARKER") {

@@ -684,9 +684,9 @@ func (c *controller) statusSummary(ctx sdk.Context) string {
 	} else if hasHandoff {
 		lines = append(lines, "跨会话交接：已就绪（运行 /devflow fresh 确认并切换新会话）")
 	} else if c.canCheckpoint {
-		lines = append(lines, fmt.Sprintf("工作流自动交接：已启用（上下文 ≥ %d%%、压缩前检查点或工具主动交接）", autoWindowPercent))
+		lines = append(lines, fmt.Sprintf("工作流自动交接：已启用（待派发 ≥ %d%%，执行中 ≥ %d%%，压缩前检查点优先，支持工具主动交接）", dispatchHandoffPercent, checkpointHandoffPercent))
 	} else if c.canAutoHandoff {
-		lines = append(lines, fmt.Sprintf("工作流自动交接：已启用（上下文 ≥ %d%% 或工具主动交接）", autoWindowPercent))
+		lines = append(lines, fmt.Sprintf("工作流自动交接：已启用（待派发 ≥ %d%% 或工具主动交接）", dispatchHandoffPercent))
 	} else {
 		lines = append(lines, "工作流自动交接：当前宿主不支持，任务将在原会话续派")
 	}

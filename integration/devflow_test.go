@@ -777,8 +777,20 @@ type handoffCase struct {
 func startAutoHandoffLLM(t *testing.T, tt handoffCase) *httptest.Server {
 	t.Helper()
 	return startMockLLM(t, func(step int, req mockReq) sseReply {
-		if tt.atComplete && tt.wantNew && step >= 5 {
-			step++ // No final assistant message is needed after the tool result.
+		if tt.atComplete && step >= 4 {
+			// At 82% the ordinary tool must stay in T1's session. Only the
+			// following complete call should transfer the queue to T2.
+			if step == 4 {
+				work := tc("progress", "bash", `{"command":"printf checked"}`)
+				work.PromptTokens = tt.promptTokens
+				return work
+			}
+			if step == 5 && (!strings.Contains(fmt.Sprint(req.Messages), "OLD_SESSION_MARKER") || !strings.Contains(lastToolResultText(req), "checked")) {
+				t.Error("mid-task tool should stay in the original session below 85%")
+			}
+			if step == 5 || !tt.wantNew {
+				step-- // With handoff, the extra tool replaces the final assistant reply.
+			}
 		}
 		if tt.tool && step >= 5 {
 			if step == 5 {
@@ -843,10 +855,10 @@ func TestWorkflowAutoHandoff(t *testing.T) {
 	patched := autoHandoffHost()
 	for _, tt := range []handoffCase{
 		{name: "high", promptTokens: 30000, wantNew: patched},
-		{name: "low", promptTokens: 1000},
+		{name: "below-80", promptTokens: 26000},
 		{name: "tool", promptTokens: 1000, tool: true, wantNew: patched},
 		{name: "large-workflow", promptTokens: 30000, large: true, wantNew: patched},
-		{name: "complete-tool", promptTokens: 30000, atComplete: true, wantNew: patched},
+		{name: "complete-tool", promptTokens: 27000, atComplete: true, wantNew: patched},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -900,7 +912,7 @@ func TestRepeatedWorkflowHandoffs(t *testing.T) {
 			}
 			return tc("finish-"+id, "task_workflow", fmt.Sprintf(`{"action":"complete","taskId":"%[1]s","completionSummary":"完成 %[1]s","verification":["check-%[1]s"]}`, id))
 		case 5, 7, 9:
-			return sseReply{Text: fmt.Sprintf("MESSAGE_%d", step), PromptTokens: 26000}
+			return sseReply{Text: fmt.Sprintf("MESSAGE_%d", step), PromptTokens: 27000}
 		default:
 			t.Errorf("unexpected request after final task: %d", step)
 			return sseReply{Text: "end"}
@@ -966,7 +978,7 @@ func TestThresholdBetweenTasks(t *testing.T) {
 		case 4:
 			return tc("s4", "task_workflow", `{"action":"complete","taskId":"T1","completionSummary":"已完成开发","verification":["ok"]}`)
 		case 5:
-			return sseReply{Text: "T1 完成", PromptTokens: 31000}
+			return sseReply{Text: "T1 完成", PromptTokens: 24000} // Host threshold precedes 80%.
 		case 6:
 			if b, _ := json.Marshal(req.Messages); !strings.Contains(string(b), "# Conversation") {
 				t.Error("expected a compaction request before T2")
