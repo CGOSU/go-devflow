@@ -116,12 +116,46 @@ func TestPreviewAgesAndRemainsRecallable(t *testing.T) {
 	if err != nil || !bytes.Contains(log, preview) {
 		t.Fatalf("projecting tool history should preserve the stored preview: %v", err)
 	}
+	usage := readRunUsage(t, log)
+	if len(usage) != 1 || usage[0]["l1Saved"] <= 0 || usage[0]["l2Saved"] != int64(3*(len(receipt(first, "big"))-len(receipt(packed, "big")))/4) || usage[0]["l3Saved"] != 0 {
+		t.Fatalf("expected one L1 and three projected L2 sends: %v", usage)
+	}
 	resumed := startHost(t, dir, srv.URL, opts)
 	resumed.runCommand(map[string]string{"id": "resume", "type": "switch_session", "sessionPath": path}, "")
 	resumed.promptAndWaitRuns("recall", "再次核对日志", 1)
 }
 
+func readRunUsage(t *testing.T, log []byte) []map[string]int64 {
+	t.Helper()
+	var runs []map[string]int64
+	for line := range bytes.Lines(log) {
+		var entry struct {
+			CustomType string
+			Data       json.RawMessage
+		}
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry.CustomType == "devflow.usage.v1" {
+			var run map[string]int64
+			if err := json.Unmarshal(entry.Data, &run); err != nil || run["durationMs"] <= 0 || run["startedAt"] <= 0 {
+				t.Fatalf("invalid run %s: %v", entry.Data, err)
+			}
+			runs = append(runs, run)
+		}
+	}
+	return runs
+}
+
 func TestCompletedTaskProjectsReadOnDispatch(t *testing.T) {
+	for _, persist := range []bool{false, true} {
+		t.Run(fmt.Sprintf("persist=%t", persist), func(t *testing.T) {
+			testCompletedTaskProjectsRead(t, persist)
+		})
+	}
+}
+
+func testCompletedTaskProjectsRead(t *testing.T, persist bool) {
 	dir := t.TempDir()
 	const marker = "READ_MIDDLE_1987"
 	half := strings.Repeat("task evidence\n", 160)
@@ -179,9 +213,20 @@ func TestCompletedTaskProjectsReadOnDispatch(t *testing.T) {
 		}
 		return sseReply{Text: "done"}
 	})
-	h := startHost(t, dir, srv.URL, hostOptions{})
+	h := startHost(t, dir, srv.URL, hostOptions{persistSession: persist})
 	h.promptAndWaitRuns("project", "开始核验", 3)
 	h.sendCommand("done", "/devflow status", "历史预览 0 条 · 工作流只读结果 1 条")
+	if persist {
+		log, err := os.ReadFile(h.sessionStats().SessionFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		usage := readRunUsage(t, log)
+		if len(usage) != 3 || usage[0]["l3Saved"] != 0 || usage[1]["l3Saved"] != 0 || usage[2]["l3Saved"] <= 0 {
+			t.Fatalf("expected L3 after dispatch only: %v", usage)
+		}
+		return
+	}
 	files, err := filepath.Glob(filepath.Join(dir, "state", "*", "observations-*"))
 	if err != nil || len(files) != 0 {
 		t.Fatalf("unexpected persistent observation in --no-session: %v, %v", files, err)

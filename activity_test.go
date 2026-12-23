@@ -114,3 +114,30 @@ func TestStatusBarCompactWidthAndSavings(t *testing.T) {
 		t.Fatalf("unexpected cumulative turn notice: %s", notice2)
 	}
 }
+
+func TestRunUsageCountsSuccessfulProjectionsOnce(t *testing.T) {
+	m := newSavingsMeter()
+	m.beginTurn()
+	m.recordPreview(sol.PreviewUsage{Original: 16001, Shown: 4001})
+	p := sol.Projection{PreviewSavedBytes: 400, ReadSavedBytes: 800}
+	m.setProjection(p)
+	m.setProjection(p)
+	m.finishRequest("toolUse")
+	m.finishRequest("stop")
+	m.setProjection(p)
+	m.finishRequest("aborted")
+	m.setProjection(p)
+	m.finishRequest("stop")
+	run, ok := m.takeRun()
+	if !ok || run.StartedAt <= 0 || run.L1Saved != 3000 || run.L2Saved != 200 || run.L3Saved != 400 {
+		t.Fatalf("incorrect run totals: %+v", run)
+	}
+	if _, ok := m.takeRun(); ok {
+		t.Fatal("duplicated agent_end")
+	}
+	m.beginTurn()
+	other, _ := m.takeRun()
+	if other.L1Saved+other.L2Saved+other.L3Saved != 0 {
+		t.Fatalf("previous run counted again: %+v", other)
+	}
+}

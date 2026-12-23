@@ -46,6 +46,32 @@ func TestNumericVersions(t *testing.T) {
 	}
 }
 
+func TestCompanionVersion(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "pi-usage")
+	if usageVersion(bin) != "" {
+		t.Fatal("missing companion should trigger a build")
+	}
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\ntouch invoked\necho 'pi-usage v0.9.5'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if usageVersion(bin) != "" {
+		t.Fatal("accepted an unrelated launcher")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "invoked")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("executed an unrelated launcher")
+	}
+	bin = filepath.Join(t.TempDir(), "pi-usage")
+	t.Setenv("GOWORK", "off")
+	if err := run("../usage", "go", "build", "-mod=readonly", "-buildvcs=false", "-trimpath",
+		"-ldflags", "-X main.version=v0.9.5", "-o", bin, "."); err != nil {
+		t.Fatal(err)
+	}
+	if got := usageVersion(bin); got != "v0.9.5" {
+		t.Fatalf("companion version %q", got)
+	}
+}
+
 func put(t *testing.T, dir, name, content string) {
 	t.Helper()
 	file := filepath.Join(dir, name)
@@ -67,7 +93,7 @@ func assertFile(t *testing.T, dir, name, want string) {
 
 func TestSnapshotIsolatesModuleAndSettings(t *testing.T) {
 	root := t.TempDir()
-	for _, name := range []string{"go.mod", "go.sum", "extension.go", "internal/sample.go", "integration/mock_test.go", "packaging/build.sh", ".pi/settings.json", "dist/devflow"} {
+	for _, name := range []string{"go.mod", "go.sum", "extension.go", "internal/sample.go", "integration/mock_test.go", "packaging/build.sh", "packaging/usage/go.mod", ".pi/settings.json", "dist/devflow"} {
 		put(t, root, name, "original")
 	}
 	work := filepath.Join(t.TempDir(), "devflow")
@@ -77,6 +103,7 @@ func TestSnapshotIsolatesModuleAndSettings(t *testing.T) {
 	put(t, work, "go.mod", "updated")
 	assertFile(t, root, "go.mod", "original")
 	assertFile(t, work, "integration/mock_test.go", "original")
+	assertFile(t, work, "packaging/usage/go.mod", "original")
 	for _, name := range []string{".pi", "dist"} {
 		if _, err := os.Stat(filepath.Join(work, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unexpected inherited %s", name)
@@ -88,7 +115,7 @@ func TestPublishRollback(t *testing.T) {
 	for _, mode := range []string{"success", "install failure", "unsafe destination"} {
 		t.Run(mode, func(t *testing.T) {
 			root, work := t.TempDir(), t.TempDir()
-			files := []string{"go.mod", "go.sum", "dist/devflow", "dist/release.tar.gz"}
+			files := []string{"go.mod", "go.sum", "dist/devflow", "dist/pi-usage", "dist/release.tar.gz"}
 			for _, name := range files {
 				put(t, root, name, "previous")
 				put(t, work, name, "candidate")

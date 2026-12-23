@@ -74,9 +74,13 @@ export PIG_CODING_AGENT_DIR="$stage/agent"
 )
 "$stage/devflow-bin" version
 
-# Bundle upstream notices alongside the native executable.
+# Build the usage CLI independently so PiG discovers only the extension.
 name="devflow-$(go env GOOS)-$(go env GOARCH)"
 bundle="$stage/$name"
+mkdir -p "$bundle"
+GOWORK=off go -C packaging/usage build -mod=readonly -trimpath -buildvcs=false \
+    -ldflags "-X main.version=$required" -o "$bundle/pi-usage" .
+"$bundle/pi-usage" --version
 # Keep PiG notices separate from pig on case-insensitive filesystems.
 notices="$bundle/PiG-notices"
 mkdir -p "$notices/LICENSES"
@@ -90,5 +94,6 @@ archive="$name.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$stage/$archive" -C "$stage" "$name"
 sh packaging/test-release.sh "$stage/$archive"
 mv "$bundle/pig" dist/devflow
+mv "$bundle/pi-usage" dist/pi-usage
 mv "$stage/$archive" "dist/$archive"
 (cd dist && shasum -a 256 "$archive" > "$archive.sha256" && shasum -a 256 -c "$archive.sha256")

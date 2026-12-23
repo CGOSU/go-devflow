@@ -3,20 +3,24 @@ package devflow
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"devflow/internal/sol"
 )
 
 // Keep cumulative first-pass savings separate from the most recent request.
 type savingsMeter struct {
-	mu             sync.Mutex
-	projection     sol.Projection
-	previewCount   int
-	originalTokens int
-	previewTokens  int
-	turnCount      int
-	turnOriginal   int
-	turnPreview    int
+	mu               sync.Mutex
+	projection       sol.Projection
+	previewCount     int
+	originalTokens   int
+	previewTokens    int
+	turnCount        int
+	turnOriginal     int
+	turnPreview      int
+	started          time.Time
+	pending          bool
+	l2Bytes, l3Bytes int
 }
 
 func newSavingsMeter() *savingsMeter {
@@ -30,6 +34,8 @@ func (m *savingsMeter) reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.projection = sol.Projection{}
+	m.started = time.Time{}
+	m.pending = false
 	m.previewCount = 0
 	m.originalTokens = 0
 	m.previewTokens = 0
@@ -42,6 +48,7 @@ func (m *savingsMeter) setProjection(p sol.Projection) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.projection = p
+	m.pending = true
 }
 
 func (m *savingsMeter) projectionDetail() string {
@@ -60,6 +67,45 @@ func (m *savingsMeter) beginTurn() {
 	m.turnCount = 0
 	m.turnOriginal = 0
 	m.turnPreview = 0
+	m.started = time.Now()
+	m.pending = false
+	m.l2Bytes, m.l3Bytes = 0, 0
+}
+
+// The host may rebuild context several times or abort before sending. Charge
+// the last projection once, and only when the corresponding reply succeeds.
+func (m *savingsMeter) finishRequest(stop string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pending && (stop == "stop" || stop == "toolUse" || stop == "length") {
+		m.l2Bytes += m.projection.PreviewSavedBytes
+		m.l3Bytes += m.projection.ReadSavedBytes
+	}
+	m.pending = false
+}
+
+// Stored as a private session entry. No message content or cumulative timer
+// is copied into a new session during handoff.
+type runUsage struct {
+	StartedAt  int64 `json:"startedAt"`
+	DurationMS int64 `json:"durationMs"`
+	L1Saved    int   `json:"l1Saved"`
+	L2Saved    int   `json:"l2Saved"`
+	L3Saved    int   `json:"l3Saved"`
+}
+
+func (m *savingsMeter) takeRun() (runUsage, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.started.IsZero() {
+		return runUsage{}, false
+	}
+	start := m.started
+	m.started = time.Time{}
+	return runUsage{
+		StartedAt: start.UnixMilli(), DurationMS: time.Since(start).Milliseconds(),
+		L1Saved: max(0, m.turnOriginal-m.turnPreview), L2Saved: m.l2Bytes / 4, L3Saved: m.l3Bytes / 4,
+	}, true
 }
 
 func (m *savingsMeter) recordPreview(u sol.PreviewUsage) {

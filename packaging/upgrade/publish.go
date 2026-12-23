@@ -95,7 +95,7 @@ func snapshot(root, work string) error {
 }
 
 // Stage renames on the destination filesystem. The global installer runs last
-// and already backs up the executable before its own atomic replacement.
+// and handles backup and rollback of the two installed commands.
 func publish(root, work string, install func() error) (err error) {
 	release, err := os.ReadDir(filepath.Join(work, "dist"))
 	if err != nil {

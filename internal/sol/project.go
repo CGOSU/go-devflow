@@ -9,7 +9,8 @@ const previewSends = 2
 
 // Projection measures only the additional reduction on one outgoing request.
 type Projection struct {
-	Previews, Reads, SavedBytes int
+	Previews, Reads, SavedBytes       int
+	PreviewSavedBytes, ReadSavedBytes int
 }
 
 type observation struct {
@@ -41,11 +42,14 @@ func (p *Projection) shorten(o observation, short string, preview bool) bool {
 	// Never replace the message itself. PiG uses message identity to restore
 	// interleaved system messages and tool declarations at their old offsets.
 	o.message["content"] = []any{map[string]any{"type": "text", "text": short}}
-	p.SavedBytes += len(o.text) - len(short)
+	delta := len(o.text) - len(short)
+	p.SavedBytes += delta
 	if preview {
 		p.Previews++
+		p.PreviewSavedBytes += delta
 	} else {
 		p.Reads++
+		p.ReadSavedBytes += delta
 	}
 	return true
 }

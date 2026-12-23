@@ -1,4 +1,4 @@
-// Command upgrade builds and checks a candidate in isolation before replacing pig.
+// Command upgrade builds and checks a candidate before replacing pig and pi-usage.
 package main
 
 import (
@@ -143,6 +143,20 @@ func fused(path string) bool {
 	return false
 }
 
+// Never invoke an existing third-party launcher just to check its version.
+func usageVersion(path string) string {
+	info, err := buildinfo.ReadFile(path)
+	if err != nil || info.Path != "devflow/usage" {
+		return ""
+	}
+	out, err := output(filepath.Dir(path), path, "--version")
+	v, ok := strings.CutPrefix(out, "pi-usage ")
+	if err != nil || !ok || !stable.MatchString(v) {
+		return ""
+	}
+	return v
+}
+
 func upgrade(target string, check bool) error {
 	// mise invokes this independent module with go -C packaging/upgrade.
 	root, err := filepath.Abs("../..")
@@ -161,6 +175,14 @@ func upgrade(target string, check bool) error {
 		return errors.New("PIG_INSTALL_DIR 必须是绝对路径")
 	}
 	dest := filepath.Join(dir, "pig")
+	usage := filepath.Join(dir, "pi-usage")
+	previous := make(map[string]string)
+	for _, path := range []string{dest, usage} {
+		previous[path], err = installedDigest(path)
+		if err != nil {
+			return err
+		}
+	}
 	current, err := moduleVersion(root, pigModule)
 	if err != nil {
 		return err
@@ -184,21 +206,23 @@ func upgrade(target string, check bool) error {
 		label = "未安装"
 	}
 	fmt.Printf("PiG 仓库 %s，安装 %s（%s），目标 %s\n", current, label, dest, target)
+	companion := usageVersion(usage)
+	if companion == "" {
+		fmt.Printf("未检测到融合版配套的 pi-usage（%s）。\n", usage)
+	} else {
+		fmt.Printf("pi-usage 安装 %s（%s）。\n", companion, usage)
+	}
 	if older(target, current) || (installed != "" && older(target, installed)) {
 		return errors.New("目标版本低于仓库或安装版本，已停止以免降级")
 	}
 	if check {
 		return nil
 	}
-	if !pinned && current == target && installed == target && fused(dest) {
+	if !pinned && current == target && installed == target && companion == target && fused(dest) {
 		fmt.Println("已是当前融合版本，无需升级。")
 		return nil
 	}
 
-	previous, err := installedDigest(dest)
-	if err != nil {
-		return err
-	}
 	stage, err := os.MkdirTemp("", "devflow-upgrade-*")
 	if err != nil {
 		return err
@@ -222,8 +246,10 @@ func upgrade(target string, check bool) error {
 			return fmt.Errorf("构建期间 %s 已变更，保留本地修改，取消安装", name)
 		}
 	}
-	if now, err := installedDigest(dest); err != nil || now != previous {
-		return fmt.Errorf("构建期间 %s 已变更，取消安装", dest)
+	for path, before := range previous {
+		if now, err := installedDigest(path); err != nil || now != before {
+			return fmt.Errorf("构建期间 %s 已变更，取消安装", path)
+		}
 	}
 	return publish(root, work, func() error {
 		fmt.Println("验证通过，正在安装融合版。")
@@ -283,6 +309,10 @@ func build(work, target string) error {
 	if v, err := binaryVersion(bin); err != nil || v != target || !fused(bin) {
 		return fmt.Errorf("构建产物缺少 DevFlow 或版本与 %s 不一致", target)
 	}
+	usage := filepath.Join(work, "dist/pi-usage")
+	if usageVersion(usage) != target {
+		return fmt.Errorf("构建产物缺少 pi-usage 或版本与 %s 不一致", target)
+	}
 	os.Setenv("DEVFLOW_BUILT", "1")
 	os.Setenv("PIG_BIN", bin)
 	fmt.Println("验证融合版自动交接、压缩前检查点及任务恢复。")
@@ -292,5 +322,8 @@ func build(work, target string) error {
 	if err := run(work, "go", "test", "-mod=readonly", "-count=1", "./integration"); err != nil {
 		return err
 	}
-	return os.Link(bin, filepath.Join(work, "packaging/pig"))
+	if err := os.Link(bin, filepath.Join(work, "packaging/pig")); err != nil {
+		return err
+	}
+	return os.Link(usage, filepath.Join(work, "packaging/pi-usage"))
 }

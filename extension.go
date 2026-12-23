@@ -200,6 +200,11 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 	e.OnEvent("agent_end", func(ctx sdk.Context, _ map[string]any) (any, error) {
 		// PiG can still compact or retry before agent_settled.
 		c.saveTaskTime(c.bar.finish(ctx, nil))
+		if run, ok := c.savings.takeRun(); ok {
+			if file, err := ctx.GetSessionFile(); err == nil && file != nil && *file != "" {
+				_ = ctx.AppendEntry("devflow.usage.v1", run)
+			}
+		}
 		c.refreshStatus(ctx)
 		if notice := c.savings.finishTurnNotice(); notice != "" {
 			ctx.Notify(notice, "info")
@@ -253,6 +258,7 @@ func (c *controller) observeActivity(ctx sdk.Context, kind string, ev map[string
 			c.mu.Lock()
 			if m["role"] == "assistant" {
 				c.lastAssistantStop, _ = m["stopReason"].(string)
+				c.savings.finishRequest(c.lastAssistantStop)
 			}
 			c.observeProgressLocked(m)
 			c.mu.Unlock()

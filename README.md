@@ -8,7 +8,7 @@ DevFlow 是 PiG 的 Go 扩展，支持角色切换、扁平任务队列、工作
 
 ### 新电脑直接安装 `pig`（推荐）
 
-选择匹配系统和 CPU 的 DevFlow 发行包。包内的 `pig` 已内置 DevFlow，无需安装 Go、Node.js、mise 或单独的 PiG，也无需复制源码和 `packages` 配置。
+选择匹配系统和 CPU 的 DevFlow 发行包。包内的 `pig` 已内置 DevFlow，另附 Go 版用量统计命令 `pi-usage`。无需安装 Go、Node.js、DuckDB、mise 或单独的 PiG，也无需复制源码和 `packages` 配置。
 
 以 Apple Silicon Mac 为例，在下载目录执行：
 
@@ -21,7 +21,7 @@ pig
 
 已经解压的用户可直接在解压目录运行 `sh install.sh`。首次启动时在 PiG 中输入 `/login` 登录，再输入 `/devflow status` 验证。输入 `/devflow` 可打开面板。
 
-- 默认安装到 `~/.local/bin/pig`。若终端找不到命令或仍启动旧版，执行 `export PATH="$HOME/.local/bin:$PATH"`，并将这行加入 shell 启动文件。用 `type -a pig` 核对顺序。
+- 默认安装到 `~/.local/bin/pig` 和 `~/.local/bin/pi-usage`。若终端找不到命令或仍启动旧版，执行 `export PATH="$HOME/.local/bin:$PATH"`，并将这行加入 shell 启动文件。用 `type -a pig pi-usage` 核对顺序。
 - 若要更换安装目录，可在解压目录执行 `PIG_INSTALL_DIR="$HOME/bin" sh install.sh`。安装器不修改 shell 配置。
 - 更新融合版时，解压新版后执行 `sh install.sh --replace`，旧的普通文件会备份在同一目录。符号链接请用原包管理器处理。不要用上游 `pig update` 更新融合包。
 - 如果此前装过源码扩展，可先在原仓库用旧宿主执行 `pig remove .`，避免启动时继续查找旧源码路径。
@@ -30,9 +30,9 @@ pig
 
 在 DevFlow 仓库根目录运行 `mise run upgrade`。需要 Go、Git 和现有构建工具链。只想查看官方稳定版、仓库版本和安装位置时使用 `mise run upgrade -- --check`。
 
-1. 从 [PiG 官方发布页](https://github.com/Pi-in-Go/PiG/releases/latest) 获取最新稳定版本，按该版本的 `go.mod` 选择配套 SDK。仓库和已安装的融合版均为目标版本时直接结束。
+1. 从 [PiG 官方发布页](https://github.com/Pi-in-Go/PiG/releases/latest) 获取最新稳定版本，按该版本的 `go.mod` 选择配套 SDK。仓库、已安装的融合版与 Go 版 `pi-usage` 均为目标版本时直接结束。
 2. 在临时目录复制当前工作区源码（包含未提交改动），更新依赖，检查交接补丁，编译目标版本的原版 PiG。先检查源码扩展和竞态，再构建融合包并验证交接、压缩前检查点、重试与恢复。安装了 `expect` 时也会跑终端界面测试。
-3. 全部通过后写回 `go.mod`、`go.sum` 和本机 `dist/` 产物，并备份、替换 `~/.local/bin/pig`。设置 `PIG_INSTALL_DIR` 可指定其他绝对目录。旧版保存在安装目录下的 `pig.backup.*`，过程中不会自动提交改动或重启正在运行的会话。
+3. 全部通过后写回 `go.mod`、`go.sum` 和本机 `dist/` 产物，并备份、替换 `pig` 与 `pi-usage`。设置 `PIG_INSTALL_DIR` 可指定其他绝对目录。旧版分别保存在安装目录下的 `pig.backup.*` 和 `pi-usage.backup.*`，过程中不会自动提交改动或重启正在运行的会话。
 
 补丁冲突、依赖下载或测试失败时保留原版本。补丁需要适配时修改 [pig-handoff.patch](packaging/pig-handoff.patch) 后重跑。指定版本或重建同一版本可用 `mise run upgrade -- --version v0.9.5`，禁止降级。重启 PiG 后用 `/devflow status` 确认「压缩前检查点」已启用。
 
@@ -65,12 +65,30 @@ pig
 
 融合构建使用与 `go.mod` 中 PiG 主模块版本一致的宿主。构建和默认开发入口均需要 Git，在临时目录对 PiG 源码副本应用[交接补丁](packaging/pig-handoff.patch)，不会修改 Go 模块缓存中的源码。升级 PiG 时需复核工具结果落盘到压缩之间的事件顺序、终端界面派发扩展命令，以及 RPC 关闭旧会话后初始化新会话的流程。
 
-构建后可本地运行 `dist/devflow`，分发时使用 `dist/devflow-<系统>-<架构>.tar.gz` 和对应的 `.sha256`。构建会在临时目录解压并验证安装流程。
+构建后可本地运行 `dist/devflow` 和 `dist/pi-usage`，分发时使用 `dist/devflow-<系统>-<架构>.tar.gz` 和对应的 `.sha256`。构建会在临时目录解压并验证安装流程。
 
 ```sh
 mise run build
 ./dist/devflow
+./dist/pi-usage --version
 ```
+
+### 在终端查看会话用量
+
+`pi-usage` 默认按模型汇总本地今天的记录。日期支持 `today`、`yesterday`、`7d`、`YYYY-MM`、单日、含起止日期的区间和 `all`。用 `--help` 查看完整选项。
+
+```sh
+pi-usage --update
+pi-usage 7d --group-by project
+pi-usage all --project StratGauge --group-by workflow
+pi-usage all --workflow wf_123456789abc --json
+pi-usage 2026-12-01 2026-12-23 --model provider/model --group-by date --output bill.svg
+```
+
+- **数据与缓存**。默认扫描 `~/.pig/agent/sessions` 下的会话和项目一级子目录。支持 `PIG_CODING_AGENT_DIR`、`PIG_CODING_AGENT_SESSION_DIR` 及原 Pi 同名的 `PI_*` 变量。新缓存默认为 agent 目录下的 `pi-usage.json`，只存统计和索引所需字段，不保存提示词、回复正文或工具输出。首次运行从 JSONL 建库，一小时后或跨本地日期自动检查，`--update` 立即增量刷新。可用 `--db` 或 `PI_USAGE_DB` 指定独立缓存。旧的 DuckDB 数据库保持原样，只有数据库而没有源日志的记录无法重建。
+- **用量与费用**。统计助手、工具、压缩摘要、分支摘要和子代理用量，分叉复制的相同记录只计一次。输入缓存命中率为 `cacheRead / (input + cacheRead + cacheWrite)`。费用取自日志，区分服务商上报、估算和缺价。缓存节省用同次请求的普通输入单价计算读写缓存的等价成本，再扣除实际记录的读写费用。缺少单价时显示可估算的请求数。负值表示写入成本高于节省额。
+- **跨会话时间**。自动交接沿用工作流 ID。按此 ID 汇总时累计各会话的运行时长，排除交接等待和用户离开时间。新版本在每轮结束后写入 `devflow.usage.v1`，旧记录以同日不超过 5 分钟的相邻事件间隔估算活跃时间。模型等待优先使用 `durationMs`。会话跨度按会话和本地日期分别计算首尾间隔后相加。
+- **精简估算**。L1 统计首次预览，L2 和 L3 分别累计成功请求中压短的历史预览与已完成任务的只读结果，按约 4 字节一个 token 换算。三项描述不同阶段的流量，不能直接折成账单节省。同轮切换多个模型时，精简量归入最后回复的模型。旧版只可从预览头部回算 L1，缺少新记录时 L2、L3 显示 `--`。JSON 中 `measuredRuns` 表示有新记录的运行次数，`cacheHitRate` 取值为 0 到 1。
 
 ## 核心工具与角色
 
