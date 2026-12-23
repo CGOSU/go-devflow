@@ -2,141 +2,154 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
-// Add columns in order of usefulness, measuring the actual data first.
-// Very narrow windows get a separate line for the key instead of a clipped table.
-type column struct {
-	label  string
-	width  int
-	values []string
-}
-
-func makeColumn(s summary, label string, value func(row) string) column {
-	c := column{label: label, width: labelWidth(label)}
-	for _, r := range s.Rows {
-		v := value(r)
-		c.values = append(c.values, v)
-		c.width = max(c.width, labelWidth(v))
+// Use a consistent cents column without making a sub-cent charge look free.
+// --details retains the four-decimal readings from the log.
+func displayCost(r row) string {
+	if r.Cost > 0 && r.Cost < 0.01 {
+		return "<$0.01"
 	}
-	return c
-}
-
-func timeColumn(group string) (string, func(row) string) {
-	if group == "model" {
-		return "模型等待", func(r row) string { return duration(r.ModelWaitSeconds) }
+	if r.Cost >= 0.01 && r.Cost < 1 {
+		return fmt.Sprintf("$%.2f", r.Cost)
 	}
-	return "执行时间", func(r row) string { return duration(r.ActiveSeconds) }
+	return costLabel(r)
 }
 
-func (p *report) breakdown(s summary, details bool) {
+// Lift a shared provider into the heading. For projects only shorten paths
+// when the leaf name identifies one project in this result.
+func groupLabels(s summary) (string, []string) {
 	title := groupNames[s.GroupBy]
-	names := makeColumn(s, title, func(r row) string { return cleanLabel(r.Name) })
-	tokens := makeColumn(s, "Token", func(r row) string { return formatNumber(r.Tokens) })
-	cost := makeColumn(s, "费用", costLabel)
-	timeLabel, elapsed := timeColumn(s.GroupBy)
-	if p.width < min(16, names.width)+tokens.width+cost.width+6 {
-		p.fields(subtle, title+"明细")
-		for i, r := range s.Rows {
-			if details {
-				p.fields(bold, names.values[i])
-			} else {
-				p.line(p.ink(bold, shorten(names.values[i], p.width)))
+	names := make([]string, len(s.Rows))
+	for i, r := range s.Rows {
+		names[i] = cleanLabel(r.Name)
+	}
+	switch s.GroupBy {
+	case "model":
+		provider, _, ok := strings.Cut(names[0], "/")
+		if !ok || provider == "" {
+			break
+		}
+		prefix := provider + "/"
+		for _, name := range names {
+			if !strings.HasPrefix(name, prefix) || name == prefix {
+				return title, names
 			}
-			p.fields("", tokens.values[i]+" Token", cost.values[i])
-			p.fields(subtle, "命中 "+hitRate(r), fmt.Sprintf("%d 次调用", r.Calls))
-			if details {
-				p.detail(r, timeLabel+" "+elapsed(r), formatTPS(r.AvgTPS)+" tok/s")
+		}
+		title += "  /  " + provider
+		for i := range names {
+			names[i] = strings.TrimPrefix(names[i], prefix)
+		}
+	case "project":
+		count := map[string]int{}
+		for _, name := range names {
+			count[filepath.Base(name)]++
+		}
+		for i, name := range names {
+			if leaf := filepath.Base(name); count[leaf] == 1 && leaf != "." {
+				names[i] = leaf
+			}
+		}
+	}
+	return title, names
+}
+
+func (p *report) breakdown(s summary) {
+	title, names := groupLabels(s)
+	// Stable column order. Reserve three spaces between numbers before
+	// considering less important columns such as the per-group call count.
+	rows := [][5]string{{title, "调用", "Token", "命中率", "费用"}}
+	for i, r := range s.Rows {
+		rows = append(rows, [5]string{names[i], formatNumber(int64(r.Calls)), formatNumber(r.Tokens), hitRate(r), displayCost(r)})
+	}
+	var widths [5]int
+	for _, row := range rows {
+		for i, v := range row {
+			widths[i] = max(widths[i], labelWidth(v))
+		}
+	}
+	for _, keys := range [][]int{{0, 1, 2, 3, 4}, {0, 2, 3, 4}, {0, 2, 4}} {
+		free := p.width
+		for _, k := range keys {
+			free -= widths[k]
+		}
+		if free < 3*(len(keys)-1) {
+			continue
+		}
+		gap := min(7, free/(len(keys)-1))
+		for i, row := range rows {
+			line := row[0] + spaces(widths[0]-labelWidth(row[0])+free-gap*(len(keys)-1))
+			for _, k := range keys[1:] {
+				line += spaces(gap+widths[k]-labelWidth(row[k])) + row[k]
+			}
+			if i == 0 {
+				p.line(p.ink(bold, line))
+				p.line(p.ink(subtle, strings.Repeat("─", p.width)))
+			} else {
+				p.line(line)
 			}
 		}
 		return
 	}
-	rate := makeColumn(s, "命中率", hitRate)
-	calls := makeColumn(s, "调用", func(r row) string { return formatNumber(int64(r.Calls)) })
-	pace := makeColumn(s, "tok/s", func(r row) string { return formatTPS(r.AvgTPS) })
-	wait := makeColumn(s, timeLabel, elapsed)
-	room := p.width - tokens.width - cost.width - 4
-	for _, c := range []*column{&rate, &calls, &pace, &wait} {
-		if room-c.width-2 >= min(28, names.width) {
-			room -= c.width + 2
+	// No table fits. Give each name a line and preserve both key amounts.
+	p.fields(bold, title)
+	for i, r := range s.Rows {
+		p.line("")
+		p.fields("", names[i])
+		n, cost := formatNumber(r.Tokens), displayCost(r)
+		if labelWidth(n)+labelWidth(cost)+8 > p.width {
+			p.readings([]reading{{"Token", n}, {"费用", cost}}, true)
 		} else {
-			c.width = 0
-		}
-	}
-	names.width = min(names.width, room)
-	// Bars share one scale, based on the filtered total rather than the
-	// largest row. Always retain the numeric token count for small groups.
-	bar := 0
-	if room-names.width >= 11 {
-		bar = min(16, room-names.width-2)
-	}
-	names.width = room
-	if bar > 0 {
-		names.width -= bar + 2
-	}
-	for i := -1; i < len(s.Rows); i++ {
-		name := title
-		if i >= 0 {
-			name = shorten(names.values[i], names.width)
-		}
-		line := name + spaces(names.width-labelWidth(name))
-		for _, c := range []*column{&calls, &tokens, &rate, &pace, &wait, &cost} {
-			if c.width == 0 {
-				continue
-			}
-			v := c.label
-			if i >= 0 {
-				v = c.values[i]
-			}
-			w := labelWidth(v)
-			if i >= 0 && c == &cost {
-				v = p.ink(bold, v)
-			}
-			line += spaces(2+c.width-w) + v
-			if c == &tokens && bar > 0 {
-				line += "  "
-				if i < 0 {
-					line += "用量占比" + spaces(bar-8)
-				} else {
-					share := float64(s.Rows[i].Tokens) / float64(max(int64(1), s.Total.Tokens))
-					n := max(0, min(bar, int(float64(bar)*share+.5)))
-					line += p.ink(accent, strings.Repeat("━", n)) + p.ink(subtle, strings.Repeat("╌", bar-n))
-				}
-			}
-		}
-		if i < 0 {
-			p.line(p.ink(subtle, line))
-			continue
-		}
-		p.line(line)
-		if details {
-			if name != names.values[i] {
-				p.fields(subtle, names.values[i])
-			}
-			var extra []string
-			for _, c := range []*column{&calls, &rate, &pace, &wait} {
-				if c.width == 0 {
-					extra = append(extra, c.label+" "+c.values[i])
-				}
-			}
-			p.detail(s.Rows[i], extra...)
+			p.readings([]reading{{n + " Token", cost}}, true)
 		}
 	}
 }
 
-func (p *report) detail(r row, extra ...string) {
-	if len(extra) > 0 {
-		extra[0] = "  " + extra[0]
-		p.fields(subtle, extra...)
+func priceDetail(amount float64, known bool) string {
+	if !known {
+		return "未知"
 	}
-	p.fields(subtle, "  输入 "+formatNumber(r.Input), "输出 "+formatNumber(r.Output), "缓存读 "+formatNumber(r.CacheRead), "缓存写 "+formatNumber(r.CacheWrite))
-	cost, saved := costLabel(r), savingsCost(r)
-	if cost != "未知" {
-		cost = fmt.Sprintf("$%.4f", r.Cost)
+	if amount < 0 {
+		return fmt.Sprintf("-$%.4f", -amount)
 	}
-	if saved != "未知" {
-		saved = fmt.Sprintf("$%.4f", r.CacheSavings)
+	return fmt.Sprintf("$%.4f", amount)
+}
+
+func (p *report) details(s summary) {
+	t := s.Total
+	p.line("")
+	p.fields(bold, "用量明细")
+	p.readings([]reading{
+		{"普通输入", formatNumber(t.Input)}, {"输出", formatNumber(t.Output)},
+		{"缓存读取", formatNumber(t.CacheRead)}, {"缓存写入", formatNumber(t.CacheWrite)},
+		{"模型等待", duration(t.ModelWaitSeconds)}, {"会话跨度", duration(t.SessionSpanSeconds)},
+		{"平均速度", formatTPS(t.AvgTPS) + " tok/s"}, {"缓存预估节省", savingsCost(t)},
+	}, false)
+	p.fields(subtle, "缓存读取 / 总输入", formatNumber(t.CacheRead)+" / "+formatNumber(inputTotal(t)), priceCoverage(t))
+	p.line("")
+	p.fields(bold, "精简估算 (Token)")
+	l := levels(t)
+	p.fields("", "L1 "+l[0], "L2 "+l[1], "L3 "+l[2])
+	p.fields(subtle, runNote(t))
+	for _, r := range s.Rows {
+		p.line("")
+		p.fields(bold, cleanLabel(r.Name))
+		wait := reading{"执行时间", duration(r.ActiveSeconds)}
+		if s.GroupBy == "model" {
+			wait = reading{"模型等待", duration(r.ModelWaitSeconds)}
+		}
+		p.readings([]reading{
+			{"调用", formatNumber(int64(r.Calls))}, {"命中率", hitRate(r)},
+			{"普通输入", formatNumber(r.Input)}, {"输出", formatNumber(r.Output)},
+			{"缓存读取", formatNumber(r.CacheRead)}, {"缓存写入", formatNumber(r.CacheWrite)},
+			wait, {"平均速度", formatTPS(r.AvgTPS) + " tok/s"},
+			{"费用", priceDetail(r.Cost, r.UnpricedCalls == 0 || r.UnpricedCalls < r.Calls)},
+			{"缓存预估节省", priceDetail(r.CacheSavings, r.CacheCalls == 0 || r.PricedCacheCalls > 0)},
+		}, false)
+		p.fields(subtle, priceCoverage(r))
 	}
-	p.fields(subtle, "  费用 "+cost, "预估节省 "+saved, priceCoverage(r))
+	p.line("")
+	p.ends("费用以服务商账单为准", version, subtle)
 }

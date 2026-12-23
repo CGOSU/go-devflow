@@ -230,8 +230,8 @@ func (p *report) ends(left, right, style string) {
 		p.line(p.ink(style, left) + spaces(p.width-labelWidth(left)-labelWidth(right)) + p.ink(subtle, right))
 		return
 	}
-	p.line(p.ink(style, shorten(left, p.width)))
-	p.line(p.ink(subtle, shorten(right, p.width)))
+	p.fields(style, left)
+	p.fields(subtle, right)
 }
 
 // Break at field boundaries before splitting a long field.
@@ -272,127 +272,106 @@ func (p *report) fields(style string, parts ...string) {
 	}
 }
 
-func (p *report) metrics(r row) {
-	labels := []string{"总 Token", costTitle(r), "缓存命中率", "执行时间"}
-	values := []string{formatNumber(r.Tokens), costLabel(r), hitRate(r), duration(r.ActiveSeconds)}
-	if r.MeasuredRuns == 0 {
-		labels[3] = "估算执行时间"
-	}
-	n := 4
-	for n > 1 {
-		fits := true
-		for i, v := range values {
-			if max(labelWidth(v), labelWidth(labels[i]))+3 > p.width/n {
-				fits = false
-			}
-		}
-		if fits {
-			break
-		}
-		n /= 2
-	}
-	if n == 1 {
-		for i, v := range values {
-			p.ends(v, labels[i], bold)
-		}
-		return
-	}
-	for start := 0; start < 4; start += n {
-		var names, nums string
-		for j := 0; j < n; j++ {
-			i := start + j
-			code := bold
-			if i == 1 {
-				code = accent
-			}
-			names += labels[i]
-			nums += p.ink(code, values[i])
-			if j+1 < n {
-				names += spaces(p.width/n - labelWidth(labels[i]))
-				nums += spaces(p.width/n - labelWidth(values[i]))
-			}
-		}
-		p.line(p.ink(subtle, names))
-		p.line(nums)
-		if start+n < 4 {
-			p.line("")
-		}
-	}
+// Keep values next to their labels. A pair is never split across columns,
+// and a narrow terminal sees the same readings in the same order.
+type reading struct {
+	label, value string
 }
 
-// The dark portion is proportional to the input that came from cache.
-// Keep the exact count and denominator visible even without ANSI styling.
-func (p *report) cache(r row) {
-	amount := formatNumber(r.CacheRead) + " / " + formatNumber(inputTotal(r))
-	label := "缓存读取"
-	size := p.width - labelWidth(amount) - labelWidth(label) - 4
-	if size >= 8 && inputTotal(r) > 0 {
-		fill := int(math.Round(r.CacheHitRate * float64(size)))
-		fill = min(size, max(0, fill))
-		if fill == size && r.CacheRead < inputTotal(r) {
-			fill--
+func (p *report) readings(items []reading, highlight bool) {
+	gutter := 9
+	if p.width < 60 {
+		gutter = 6
+	}
+	col := (p.width - gutter) / 2
+	two := len(items)%2 == 0
+	for _, item := range items {
+		if labelWidth(item.label)+3+labelWidth(item.value) > col {
+			two = false
 		}
-		p.line(label + "  " + p.ink(accent, strings.Repeat("━", fill)) + p.ink(subtle, strings.Repeat("╌", size-fill)) + "  " + amount)
-	} else {
-		if labelWidth(amount) > p.width {
-			p.fields("", label+" "+formatNumber(r.CacheRead), "总输入 "+formatNumber(inputTotal(r)))
+	}
+	if !two {
+		col = p.width
+	}
+	cell := func(r reading) string {
+		style := ""
+		if highlight {
+			style = bold
+			if strings.Contains(r.label, "费用") {
+				style = accent
+			}
+		}
+		return r.label + spaces(col-labelWidth(r.label)-labelWidth(r.value)) + p.ink(style, r.value)
+	}
+	for i := 0; i < len(items); i++ {
+		if two {
+			p.line(cell(items[i]) + spaces(p.width-2*col) + cell(items[i+1]))
+			i++
+		} else if labelWidth(items[i].label)+2+labelWidth(items[i].value) <= col {
+			p.line(cell(items[i]))
 		} else {
-			p.fields("", label, amount)
+			p.fields(subtle, items[i].label)
+			p.fields(bold, items[i].value)
 		}
 	}
-	p.fields("", "普通输入 "+formatNumber(r.Input), "缓存写入 "+formatNumber(r.CacheWrite), "输出 "+formatNumber(r.Output))
-	p.fields("", "缓存预估节省 "+savingsCost(r), priceCoverage(r))
 }
 
-func formatReport(s summary, columns int, color, details bool) string {
-	p := report{width: min(118, max(1, columns)), color: color}
-	total := s.Total
-	title := "pi-usage"
-	if s.selection != "" {
-		title += "  /  " + s.selection
+func (p *report) header(s summary) {
+	title := s.selection
+	if title == "" {
+		title = "pi-usage"
 	}
 	if labelWidth(title) > p.width {
-		p.ends("pi-usage", dateLabel(s), accent)
-		for _, part := range strings.Split(s.selection, "  /  ") {
-			p.line(p.ink(bold, shorten(part, p.width)))
+		for _, v := range strings.Split(title, "  /  ") {
+			p.fields(bold, v)
 		}
+		p.fields(subtle, dateLabel(s))
 	} else {
-		p.ends(title, dateLabel(s), accent)
+		p.ends(title, dateLabel(s), bold)
 	}
 	updated := ""
 	if t, err := time.Parse(time.RFC3339, s.UpdatedAt); err == nil {
-		updated = "更新于 " + t.Local().Format("01-02 15:04")
+		updated = t.Local().Format("01-02 15:04") + " 更新"
 	}
-	p.ends(fmt.Sprintf("%d 个会话   %s 次调用", total.Sessions, formatNumber(int64(total.Calls))), updated, subtle)
+	counts := fmt.Sprintf("%d 个会话   %s 次调用", s.Total.Sessions, formatNumber(int64(s.Total.Calls)))
+	p.ends(counts, updated, subtle)
 	p.line("")
+}
+
+func formatReport(s summary, columns int, color, details bool) string {
+	// Bound the reading distance even when stdout spans an entire desktop.
+	p := report{width: min(74, max(1, columns-2)), color: color}
+	p.header(s)
+	r := s.Total
 	if len(s.Rows) == 0 {
 		p.fields("", "暂无用量记录", "用 pi-usage --update 刷新")
-		return strings.Join(p.lines, "\n")
-	}
-	p.metrics(total)
-	p.line("")
-	p.cache(total)
-	p.line("")
-	p.breakdown(s, details)
-	p.line("")
-	l := levels(total)
-	p.fields("", "精简估算 (Token)", "L1 "+l[0]+"   L2 "+l[1]+"   L3 "+l[2], runNote(total))
-	p.fields("", "模型等待 "+duration(total.ModelWaitSeconds), "会话跨度 "+duration(total.SessionSpanSeconds), "平均 "+formatTPS(total.AvgTPS)+" tok/s")
-	if total.UnpricedCalls > 0 {
-		p.fields("", fmt.Sprintf("费用未计入 %d 次缺价调用", total.UnpricedCalls))
-	}
-	p.line("")
-	footer := "费用以服务商账单为准"
-	if !details {
-		footer += "   --details 展开明细"
-	}
-	if labelWidth(footer) > p.width {
-		p.ends("费用以服务商账单为准", version, subtle)
-		if !details {
-			p.fields(subtle, "--details 展开明细")
-		}
 	} else {
-		p.ends(footer, version, subtle)
+		elapsed := "执行时间"
+		if r.MeasuredRuns == 0 {
+			elapsed = "估算执行时间"
+		}
+		p.readings([]reading{
+			{"总 Token", formatNumber(r.Tokens)}, {costTitle(r), displayCost(r)},
+			{"缓存命中率", hitRate(r)}, {elapsed, duration(r.ActiveSeconds)},
+		}, true)
+		if r.UnpricedCalls > 0 {
+			p.fields("", fmt.Sprintf("费用未计入 %d 次缺价调用", r.UnpricedCalls))
+		}
+		p.line("")
+		p.breakdown(s)
+		if details {
+			p.details(s)
+		} else {
+			p.line("")
+			p.fields(subtle, "--details 查看用量明细")
+		}
+	}
+	if columns >= 2 {
+		for i, line := range p.lines {
+			if line != "" {
+				p.lines[i] = " " + line
+			}
+		}
 	}
 	return strings.Join(p.lines, "\n")
 }

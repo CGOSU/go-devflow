@@ -20,7 +20,7 @@ YYYY-MM、YYYY-MM-DD、两个 YYYY-MM-DD（含首尾）或 all。
   --model <模型>     按 provider/model 或模型名筛选
   --workflow <ID>    按完整工作流 ID 筛选
   --update           立即刷新缓存（默认每小时或跨日后刷新）
-  --details          展开每组的输入、输出、缓存读写和费用明细
+  --details          展开读写量、缓存节省、耗时、三级精简及各组费用
   --db <路径>        指定 JSON 统计缓存文件
   --output <路径>    导出 SVG 对账单
   --json             输出 JSON

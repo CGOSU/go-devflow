@@ -26,22 +26,96 @@ func TestFormatReport(t *testing.T) {
 	s.selection = selectionLabel(options{Project: "StratGauge", Workflow: "wf_045c02f66a22"})
 	report := formatReport(s, 100, false, false)
 	for _, part := range []string{
-		version, s.Start, "StratGauge", "wf_045c02f66a22", "2 个会话", "$2.35", "费用（混合）", "未计入 1 次", "$0.0453", "1 / 2 次有基准价",
-		"60.00%", "300 / 500", "L1 1,245", "L2 100", "L3 0", "1h 00m 10s", "1m 15s", "2h 01m 00s",
-		"模型", "tok/s", "12.6", "provider/<model>&\"", "--details", "模型等待",
+		s.Start, "StratGauge", "wf_045c02f66a22", "2 个会话", "$2.35", "费用（混合）", "未计入 1 次",
+		"60.00%", "1h 00m 10s", "模型", "<model>&\"", "--details",
 	} {
 		if !strings.Contains(report, part) {
 			t.Errorf("report missing %q\n%s", part, report)
 		}
 	}
-	if strings.Contains(report, "\x1b") || strings.Count(report, "provider/") != 1 {
+	if strings.Contains(report, "\x1b") || strings.Count(report, "provider") != 1 {
 		t.Fatalf("unexpected escapes or repeated row: %q", report)
 	}
+	for _, part := range []string{"━", "╌", "tok/s", "精简估算", "缓存读取", "模型等待", "会话跨度"} {
+		if strings.Contains(report, part) {
+			t.Errorf("unexpected detail %q in summary", part)
+		}
+	}
 	expanded := formatReport(s, 80, false, true)
-	for _, part := range []string{"缓存读 300", "缓存写 100", "费用 $2.3500", "预估节省 $0.0453"} {
-		if !strings.Contains(expanded, part) {
+	plain := strings.Join(strings.Fields(expanded), " ")
+	for _, part := range []string{version, "provider/<model>&\"", "缓存读取 300", "缓存写入 100", "费用 $2.3500", "预估节省 $0.0453",
+		"1 / 2 次有基准价", "300 / 500", "L1 1,245", "L2 100", "L3 0", "模型等待 1m 15s", "会话跨度 2h 01m 00s", "12.6 tok/s"} {
+		if !strings.Contains(plain, part) {
 			t.Errorf("details missing %q\n%s", part, expanded)
 		}
+	}
+}
+
+func TestModelLedger(t *testing.T) {
+	s := reportSample()
+	s.Total = row{Sessions: 6, Calls: 825, Tokens: 100558955, Cost: 63.991, CostSource: "estimated"}
+	s.Rows = []row{
+		{Name: "openai-codex/gpt-6.3-astra", Calls: 824, Input: 1, Tokens: 100439146, CacheHitRate: 0.9845, Cost: 63.7514},
+		{Name: "openai-codex/模型二", Calls: 1, Input: 1, Tokens: 119809, Cost: 0.2398},
+	}
+	// This fixture contains only ASCII and CJK. Check the numeric column
+	// endpoints independently of the renderer's width and padding helpers.
+	end := func(line, needle string) int {
+		left, _, ok := strings.Cut(line, needle)
+		if !ok {
+			t.Fatalf("missing %q from %q", needle, line)
+		}
+		w := 0
+		for _, r := range left + needle {
+			w++
+			if r > 127 {
+				w++
+			}
+		}
+		return w
+	}
+	esc := regexp.MustCompile("\x1b\\[[0-9;]*m")
+	for _, width := range []int{68, 76, 80, 100, 140} {
+		for _, color := range []bool{false, true} {
+			result := esc.ReplaceAllString(formatReport(s, width, color, false), "")
+			lines := strings.Split(result, "\n")
+			if len(lines) > 14 || strings.Count(result, "openai-codex") != 1 {
+				t.Fatalf("too much detail:\n%s", result)
+			}
+			var header, first, second string
+			for _, line := range lines {
+				switch {
+				case strings.Contains(line, "openai-codex"):
+					header = line
+				case strings.Contains(line, "gpt-6.3-astra"):
+					first = line
+				case strings.Contains(line, "模型二"):
+					second = line
+				}
+			}
+			for _, col := range [][3]string{{"调用", "824", "1"}, {"Token", "100,439,146", "119,809"}, {"命中率", "98.45%", "0.00%"}, {"费用", "$63.75", "$0.24"}} {
+				if want := end(header, col[0]); end(first, col[1]) != want || end(second, col[2]) != want {
+					t.Errorf("misaligned %s at %d\n%s", col[0], width, result)
+				}
+			}
+		}
+	}
+	if narrow := formatReport(s, 38, false, false); !strings.Contains(narrow, "gpt-6.3-astra") || !strings.Contains(narrow, "119,809 Token") || strings.Count(narrow, "openai-codex") != 1 {
+		t.Fatal(narrow)
+	}
+}
+
+func TestDistinctNamesAndSmallCharges(t *testing.T) {
+	s := summary{GroupBy: "project", Rows: []row{{Name: "/user/a/data"}, {Name: "/user/b/data"}, {Name: "/user/b/app"}}}
+	if _, names := groupLabels(s); !reflect.DeepEqual(names, []string{"/user/a/data", "/user/b/data", "app"}) {
+		t.Fatal(names)
+	}
+	s = summary{GroupBy: "model", Rows: []row{{Name: "a/shared"}, {Name: "b/shared"}}}
+	if _, names := groupLabels(s); !reflect.DeepEqual(names, []string{"a/shared", "b/shared"}) {
+		t.Fatal(names)
+	}
+	if displayCost(row{Cost: .00042}) != "<$0.01" || displayCost(row{Cost: 0}) != "$0.00" || displayCost(row{Calls: 1, UnpricedCalls: 1}) != "未知" {
+		t.Fatal("small charges must be distinct from free and unknown")
 	}
 }
 
