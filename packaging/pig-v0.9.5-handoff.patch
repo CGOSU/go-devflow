@@ -1,0 +1,68 @@
+--- a/internal/codingagent/interactive_extensions.go
++++ b/internal/codingagent/interactive_extensions.go
+@@ -30 +30 @@
+-	return m.deliverUserMessageAfter(content, deliverAs, nil)
++	return m.deliverUserMessageAfter(content, deliverAs, nil, nil)
+@@ -34 +34 @@
+-func (m *InteractiveMode) deliverUserMessageAfter(content any, deliverAs extension.DeliverAs, after func(report func())) error {
++func (m *InteractiveMode) deliverUserMessageAfter(content any, deliverAs extension.DeliverAs, after func(report func()), expandTemplates *bool) error {
+@@ -83,5 +83,10 @@
+-		// Upstream sendUserMessage is prompt() with source "extension" and
+-		// no command dispatch or template expansion. A run that started
+-		// after the check above receives an unspecified delivery as a
+-		// follow-up.
+-		m.promptUserInput(m.runCtx, text, images, deliverAs != extension.DeliverAsSteer, extension.InputSourceExtension, false)
++		// Match Session.Prompt: only registered extension commands, never
++		// interactive built-ins or shell shortcuts, are eligible here.
++		expand := expandTemplates != nil && *expandTemplates
++		if expand && m.isExtensionCommand(text) {
++			name, args := parseSlashLine(text)
++			m.startExtensionCommand(m.newRunner, name, args)
++			m.takeStartedCommand() // sendUserMessage does not await the command.
++			return
++		}
++		m.promptUserInput(m.runCtx, text, images, deliverAs != extension.DeliverAsSteer, extension.InputSourceExtension, expand)
+@@ -273,3 +278,2 @@
+-				var deliverAs extension.DeliverAs
+-				if opts != nil {
+-					deliverAs = opts.DeliverAs
++				if opts == nil {
++					return m.deliverUserMessage(content, "")
+@@ -277 +281 @@
+-				return m.deliverUserMessage(content, deliverAs)
++				return m.deliverUserMessageAfter(content, opts.DeliverAs, opts.AfterRun, opts.ExpandPromptTemplates)
+@@ -726,2 +730,4 @@
+-		deliver := func() { _ = m.deliverUserMessageAfter(content, extension.DeliverAs(opts.DeliverAs), opts.AfterRun) }
+-		if m.deferSettledAction(deliver) {
++		deliver := func() error {
++			return m.deliverUserMessageAfter(content, extension.DeliverAs(opts.DeliverAs), opts.AfterRun, opts.ExpandPromptTemplates)
++		}
++		if m.deferSettledAction(func() { _ = deliver() }) {
+@@ -730 +736 @@
+-		return m.deliverUserMessageAfter(content, extension.DeliverAs(opts.DeliverAs), opts.AfterRun)
++		return deliver()
+--- a/coding/session_prompt.go
++++ b/coding/session_prompt.go
+@@ -313 +313,15 @@
+-	if s.deferSettledAction(func() { s.reportRuntimeErrorAfter(after, "send_user_message", s.Prompt(ctx, text, &opts)) }) {
++	if s.deferSettledAction(func() {
++		// A deferred command can replace its own session. Closing that
++		// session cancels its background context and joins its runs, so
++		// neither the command nor setup can belong to the outgoing run.
++		if opts.ExpandPromptTemplates != nil && *opts.ExpandPromptTemplates && strings.HasPrefix(text, "/") {
++			name, args, _ := strings.Cut(text[1:], " ")
++			if runner := s.currentRunner(); runner != nil {
++				if _, ok := runner.Command(name); ok {
++					go runner.ExecuteCommand(context.WithoutCancel(ctx), name, args)
++					return
++				}
++			}
++		}
++		s.reportRuntimeErrorAfter(after, "send_user_message", s.Prompt(ctx, text, &opts))
++	}) {
+--- a/coding/extension/host/subprocess/host.go
++++ b/coding/extension/host/subprocess/host.go
+@@ -1193 +1193,2 @@
+-	}{AgentDir: h.hostInfo.AgentDir, ConfigDirName: h.hostInfo.ConfigDirName, PackageDir: h.hostInfo.PackageDir, Version: h.hostInfo.Version}
++		SettledSessionSwitch bool `json:"settledSessionSwitch"`
++	}{AgentDir: h.hostInfo.AgentDir, ConfigDirName: h.hostInfo.ConfigDirName, PackageDir: h.hostInfo.PackageDir, Version: h.hostInfo.Version, SettledSessionSwitch: true}

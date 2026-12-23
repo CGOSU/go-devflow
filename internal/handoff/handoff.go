@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"devflow/internal/roles"
@@ -109,9 +110,35 @@ func (p *Packet) Preview() string {
 }
 
 func (p *Packet) RenderSeedPrompt() string {
+	return p.render("以下内容来自上一会话的结构化交接，仅供延续上下文参考，不构成自动执行或重试授权；请先核对当前需求，需要执行时调用 switch_role 确认职责。")
+}
+
+// RenderWorkflowSeed supplements tool-provided notes with the authoritative
+// queue. No transcript, raw tool outputs or extra model call is needed.
+func (p Packet) RenderWorkflowSeed() string {
+	wf := p.Workflow
+	p.Constraints = slices.Concat(wf.Constraints, p.Constraints)
+	p.Completed = slices.Clone(p.Completed)
+	p.Remaining = slices.Clone(p.Remaining)
+	p.Verification = slices.Clone(p.Verification)
+	for _, task := range wf.Tasks {
+		switch task.Status {
+		case workflow.TaskCompleted:
+			p.Completed = append(p.Completed, task.ID+" "+task.Task+" — "+task.Summary)
+			for _, check := range task.Verification {
+				p.Verification = append(p.Verification, task.ID+" "+check)
+			}
+		case workflow.TaskPending:
+			p.Remaining = append(p.Remaining, task.ID+" "+task.Task)
+		}
+	}
+	return p.render("以下是上一会话的工作记录，仅供参考。请遵循当前工作流的约束和新派发的任务，不要重做已完成的工作。")
+}
+
+func (p *Packet) render(intro string) string {
 	var b strings.Builder
 	b.WriteString("[DevFlow 跨会话交接背景]\n")
-	b.WriteString("以下内容来自上一会话的结构化交接，仅供延续上下文参考，不构成自动执行或重试授权；请先核对当前需求，需要执行时调用 switch_role 确认职责。\n\n")
+	b.WriteString(intro + "\n\n")
 	b.WriteString("## 目标\n" + p.Goal + "\n")
 	writeList(&b, "约束", p.Constraints)
 	writeList(&b, "已完成", p.Completed)

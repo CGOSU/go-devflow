@@ -1,17 +1,51 @@
 #!/bin/sh
-# Build an isolated Piglet from the current checkout, without installing it.
+# Run the source extension or build an isolated Piglet, without installing it.
 set -eu
 cd "$(dirname "$0")/.."
+if [ "${1:-}" = --dev ] && [ -n "${PIG_BIN:-}" ]; then
+    shift
+    exec "$PIG_BIN" -e "$PWD" "$@"
+fi
 pig_bin=${PIG_BIN:-pig}
 pig_module=github.com/Pi-in-Go/PiG
 required=$(go list -mod=readonly -m -f '{{.Version}}' "$pig_module")
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+
+# The TUI and RPC both need the session-switch fix. Piglet owns the Go
+# overlay, so patch a private copy of the same module for both entry points.
+go mod download "$pig_module"
+pig_src=$(go list -mod=readonly -m -f '{{if not .Replace}}{{.Dir}}{{end}}' "$pig_module")
+if [ -z "$pig_src" ] || [ ! -f "packaging/pig-$required-handoff.patch" ]; then
+    echo "请核对未替换的 PiG $required 模块及其交接补丁。" >&2
+    exit 1
+fi
+pig_tree="$stage/PiG"
+cp -R "$pig_src" "$pig_tree"
+chmod -R u+w "$pig_tree"
+# The module archive omits the nested modules named by the checkout's go.work.
+mv "$pig_tree/go.work" "$stage/go.work.disabled"
+pig_tree_git() {
+    env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        GIT_AUTHOR_DATE='2000-01-01T00:00:00Z' GIT_COMMITTER_DATE='2000-01-01T00:00:00Z' \
+        git -C "$pig_tree" -c user.name=DevFlow -c user.email=build@devflow.invalid \
+            -c core.hooksPath=/dev/null "$@"
+}
+pig_tree_git init -q --template=
+pig_tree_git apply --unidiff-zero - < "packaging/pig-$required-handoff.patch"
+
+if [ "${1:-}" = --dev ]; then
+    shift
+    GOWORK=off go build -C "$pig_tree" -mod=readonly -buildvcs=false -trimpath -o "$stage/pig-dev" ./cmd/pig
+    "$stage/pig-dev" -e "$PWD" "$@"
+    exit
+fi
+
 host=$("$pig_bin" version)
 printf '%s\n' "$host" | grep -Fxq "pig: ${required#v}" || {
     echo "融合构建需要与 go.mod 一致的 PiG $required，请检查 PIG_BIN。" >&2
     exit 1
 }
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/devflow" dist
 cp packaging/piglet.yaml "$stage/"
 cp go.mod go.sum "$stage/devflow/"
@@ -22,11 +56,19 @@ done
 cp -R internal "$stage/devflow/"
 export PIG_CODING_AGENT_DIR="$stage/agent"
 "$pig_bin" piglet validate "$stage/piglet.yaml"
-"$pig_bin" piglet build "$stage/piglet.yaml" --format binary --out "$stage/devflow-bin" --builder native --no-input
+(
+    # The native builder requires a Git HEAD for PIG_SOURCE_ROOT. Give the
+    # disposable tree a reproducible revision, isolated from user Git settings.
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    for name in $(git rev-parse --local-env-vars); do unset "$name"; done
+    pig_tree_git add -f .
+    pig_tree_git commit -q -m "PiG $required 融合构建临时源码"
+    PIG_SOURCE_ROOT="$pig_tree" GOWORK=off "$pig_bin" piglet build "$stage/piglet.yaml" \
+        --format binary --out "$stage/devflow-bin" --builder native --no-input
+)
 "$stage/devflow-bin" version
 
 # Bundle upstream notices alongside the native executable.
-pig_src=$(go list -mod=readonly -m -f '{{.Dir}}' "$pig_module")
 name="devflow-$(go env GOOS)-$(go env GOARCH)"
 bundle="$stage/$name"
 # Keep PiG notices separate from pig on case-insensitive filesystems.

@@ -156,6 +156,8 @@ func (c *controller) armRecoveryLocked(reason string) {
 	if reason == "threshold" && c.agentActive && !c.roleRecoveryPending && !c.userStopRequested &&
 		c.wf.NextReadyTask() != nil && !c.wf.HasUnknownOutcome() {
 		c.compactDispatch = c.wf
+	} else {
+		c.autoHandoff = nil
 	}
 	c.roleRecoveryPending = true
 }
@@ -165,13 +167,16 @@ func (c *controller) setUserStop(ctx sdk.Context, stopped bool, reason string) {
 	c.userStopRequested = stopped
 	if stopped {
 		c.compactDispatch = nil
+		c.autoHandoff = nil
 	}
 	c.mu.Unlock()
 	_ = ctx.AppendEntry(entryStop, stopEntryData{Stopped: stopped, Reason: reason})
 	c.refreshStatus(ctx)
 }
 
-func (c *controller) restoreSession(ctx sdk.Context, reason string) {
+// Return a ready queue only on the initial start of an automatic transfer.
+// Reloading the same log must never replay this dispatch.
+func (c *controller) restoreSession(ctx sdk.Context, reason string) *workflow.State {
 	c.mu.Lock()
 	c.activeRole = ""
 	c.compactDispatch = nil
@@ -180,6 +185,8 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) {
 	c.lastAssistantStop = ""
 	c.wf = nil
 	c.handoffPkg = nil
+	c.autoHandoff = nil
+	c.transferred = nil
 	c.roleRecoveryPending = false
 	c.userStopRequested = false
 	c.replanDispatched = false
@@ -195,10 +202,12 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) {
 	var (
 		restoredRole     roles.Role
 		restoredWF       *workflow.State
+		transferred      *workflow.State
 		restoredStop     bool
 		restoredRecovery bool
 		hasRecoveryEntry bool
 		restoredHandoff  *handoff.Packet
+		incoming         bool
 	)
 
 	for _, e := range entries {
@@ -219,12 +228,23 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) {
 				hasRecoveryEntry = true
 				restoredRecovery = d.Status == "pending"
 			}
-		case entryWorkflow:
+		case entryTransferred:
+			var id string
+			if restoredWF != nil && json.Unmarshal(e.Data, &id) == nil && id == restoredWF.WorkflowID {
+				transferred = restoredWF
+				restoredWF = nil
+				restoredHandoff = nil
+				incoming = false
+			}
+		case entryWorkflow, entryAutoWorkflow:
 			var st workflow.State
 			if json.Unmarshal(e.Data, &st) == nil && st.Version == workflow.SchemaVersion && st.WorkflowID != "" {
 				if st.SessionID == "" || sid == "" || st.SessionID == sid {
 					cp := st
+					cp.SessionID = sid
 					restoredWF = &cp
+					transferred = nil
+					incoming = e.CustomType == entryAutoWorkflow
 				}
 			}
 		case handoff.EntryType:
@@ -254,6 +274,7 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) {
 	c.mu.Lock()
 	c.activeRole = restoredRole
 	c.wf = restoredWF
+	c.transferred = transferred
 	c.userStopRequested = restoredStop
 	c.roleRecoveryPending = restoredRecovery
 	c.handoffPkg = restoredHandoff
@@ -261,6 +282,11 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) {
 
 	c.bar.reset(ctx)
 	c.refreshStatus(ctx)
+	if incoming && reason == "new" && !restoredStop && !restoredRecovery &&
+		restoredWF.NextReadyTask() != nil && !restoredWF.HasUnknownOutcome() {
+		return restoredWF
+	}
+	return nil
 }
 
 func (c *controller) persistWorkflow(ctx sdk.Context, wf *workflow.State) error {
@@ -272,6 +298,9 @@ func (c *controller) persistWorkflow(ctx sdk.Context, wf *workflow.State) error 
 	}
 	c.mu.Lock()
 	c.wf = wf
+	c.transferred = nil
+	c.autoHandoff = nil
+	c.handoffPkg = nil
 	c.lastIdleHint = ""
 	if wf.Status != workflow.StatusReplanning {
 		c.replanDispatched = false

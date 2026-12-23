@@ -12,12 +12,19 @@ import (
 	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
+func (c *controller) handoffInstruction() string {
+	if c.canAutoHandoff {
+		return "工作流按上下文用量自动交接，无需用户操作。若需提前切换，可在 complete 后下一项待派发时调用 session_handoff 补充关键决策和试错记录，随后立即结束本轮。其他情况下 session_handoff 仅准备交接包，由用户执行 /devflow fresh。"
+	}
+	return "session_handoff 准备跨会话交接包后由用户执行 /devflow fresh 切入新会话。"
+}
+
 func (c *controller) sessionHandoffTool() sdk.ToolDefinition {
 	return sdk.ToolDefinition{
 		Name:          policy.ToolSessionHandoff,
 		Label:         "准备跨会话交接",
 		ExecutionMode: "sequential",
-		Description:   "准备结构化跨会话交接包（不超过 32 KiB），记录目标、约束、已完成/待办、关键决策与已排除试错路径。调用完成后请提示用户在空闲时执行 /devflow fresh 预览并切换新会话。",
+		Description:   "准备跨会话交接包（不超过 32 KiB）。" + c.handoffInstruction(),
 		Parameters: sdk.Schema{
 			"type": "object",
 			"properties": map[string]any{
@@ -75,7 +82,8 @@ func (c *controller) executeSessionHandoff(ctx sdk.Context, raw map[string]any) 
 
 	c.mu.Lock()
 	role := c.activeRole
-	wf := c.wf.Clone()
+	expected := c.wf
+	wf := expected.Clone()
 	otherActive := 0
 	for id := range c.activeTools {
 		if id != ctx.ToolCallID() {
@@ -111,6 +119,12 @@ func (c *controller) executeSessionHandoff(ctx sdk.Context, raw map[string]any) 
 	c.handoffPkg = &pkg
 	c.mu.Unlock()
 	c.recordTrace(trace.Event{Event: "handoff.prepared", Role: string(role)})
+	if c.prepareAutoHandoff(expected, &pkg) {
+		return "已准备工作流交接。请立即结束本轮，DevFlow 将自动切换会话并派发下一项任务，无需用户操作。", nil
+	}
+	if wf.NextReadyTask() != nil {
+		return "已保存交接摘要。请立即结束本轮，DevFlow 将在原会话继续派发。", nil
+	}
 	return "已保存跨会话交接包。\n" + pkg.Preview() + "\n\n请提示用户在当前回合结束后执行 `/devflow fresh` 核对预览并切换新会话。", nil
 }
 
@@ -156,29 +170,7 @@ func (c *controller) runFreshHandoff(ctx sdk.Context) error {
 		}
 	}
 
-	opts := map[string]any{}
-	if file, err := ctx.GetSessionFile(); err == nil && file != nil && *file != "" {
-		opts["parentSession"] = *file
-	}
-	seedText := pkg.RenderSeedPrompt()
-	carriedWF := pkg.Workflow.Clone()
-	opts["setup"] = sdk.SetupFunc(func(sm sdk.SetupSessionManager) error {
-		if _, err := sm.AppendMessage(map[string]any{
-			"role":      "user",
-			"content":   seedText,
-			"timestamp": time.Now().UnixMilli(),
-		}); err != nil {
-			return err
-		}
-		if carriedWF != nil {
-			carriedWF.SessionID = "" // Will bind to the new session on restore
-			if _, err := sm.AppendCustomEntry(entryWorkflow, carriedWF); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-
+	opts := handoffOptions(ctx, pkg, false)
 	opts["withSession"] = sdk.WithSessionFunc(func(next sdk.ReplacedSessionContext) error {
 		next.Notify("DevFlow · 已切换到新会话并载入交接背景。", "info")
 		return nil
@@ -194,4 +186,38 @@ func (c *controller) runFreshHandoff(ctx sdk.Context) error {
 	}
 	c.recordTrace(trace.Event{Event: "handoff.completed"})
 	return nil
+}
+
+func handoffOptions(ctx sdk.Context, pkg *handoff.Packet, automatic bool) map[string]any {
+	opts := map[string]any{}
+	if file, err := ctx.GetSessionFile(); err == nil && file != nil && *file != "" {
+		opts["parentSession"] = *file
+	}
+	var seedText string
+	entryType := entryWorkflow
+	if automatic {
+		seedText = pkg.RenderWorkflowSeed()
+		entryType = entryAutoWorkflow
+	} else {
+		seedText = pkg.RenderSeedPrompt()
+	}
+	carriedWF := pkg.Workflow.Clone()
+	opts["setup"] = sdk.SetupFunc(func(sm sdk.SetupSessionManager) error {
+		if _, err := sm.AppendMessage(map[string]any{
+			"role":      "user",
+			"content":   seedText,
+			"timestamp": time.Now().UnixMilli(),
+		}); err != nil {
+			return err
+		}
+		if carriedWF != nil {
+			carriedWF.SessionID = "" // Will bind to the new session on restore
+			if _, err := sm.AppendCustomEntry(entryType, carriedWF); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	return opts
 }

@@ -43,6 +43,9 @@ type controller struct {
 	userStopRequested   bool
 	wf                  *workflow.State
 	handoffPkg          *handoff.Packet
+	canAutoHandoff      bool
+	autoHandoff         *workflowHandoff
+	transferred         *workflow.State // inactive snapshot from an outgoing branch
 	obs                 *sol.Archive
 	loops               *guard.LoopTracker
 	bar                 statusBar
@@ -62,11 +65,12 @@ type controller struct {
 func Extension() *sdk.Extension {
 	e := sdk.New("devflow")
 	c := &controller{
-		runtime:     rand.Text(),
-		obs:         &sol.Archive{},
-		loops:       &guard.LoopTracker{},
-		savings:     newSavingsMeter(),
-		activeTools: map[string]bool{},
+		canAutoHandoff: supportsAutoHandoff(),
+		runtime:        rand.Text(),
+		obs:            &sol.Archive{},
+		loops:          &guard.LoopTracker{},
+		savings:        newSavingsMeter(),
+		activeTools:    map[string]bool{},
 	}
 	c.bar.attachSavings(c.savings)
 	c.registerTools(e)
@@ -92,8 +96,12 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 	// 1) Unified lifecycle & session restoration
 	e.OnEvent("session_start", func(ctx sdk.Context, ev map[string]any) (any, error) {
 		reason, _ := ev["reason"].(string)
-		c.restoreSession(ctx, reason)
-		c.warnIfIdle(ctx)
+		if next := c.restoreSession(ctx, reason); next != nil && canSwitchSession(ctx) {
+			ctx.Notify("DevFlow · 已自动切换新会话，继续工作流。", "info")
+			c.dispatchNextTask(ctx, next)
+		} else {
+			c.warnIfIdle(ctx)
+		}
 		return nil, nil
 	})
 	e.OnEvent("session_tree", func(ctx sdk.Context, ev map[string]any) (any, error) {
@@ -123,6 +131,8 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		c.activeRole = ""
 		c.wf = nil
 		c.handoffPkg = nil
+		c.autoHandoff = nil
+		c.transferred = nil
 		c.draft = nil
 		c.roleRecoveryPending = false
 		c.compactDispatch = nil
@@ -160,6 +170,7 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 	e.OnEvent("agent_start", func(ctx sdk.Context, _ map[string]any) (any, error) {
 		c.mu.Lock()
 		c.agentActive = true
+		c.autoHandoff = nil
 		c.compactDispatch = nil
 		c.lastAssistantStop = ""
 		c.activeTools = map[string]bool{}
@@ -223,10 +234,16 @@ func (c *controller) observeActivity(ctx sdk.Context, kind string, ev map[string
 
 func (c *controller) onInput(ctx sdk.Context, ev map[string]any) (any, error) {
 	source, _ := ev["source"].(string)
+	text, _ := ev["text"].(string)
+	// Stock PiG 0.9.5's TUI can route a command through input instead
+	// of executing it. Never pass an internal dispatch to the model.
+	if token, ok := strings.CutPrefix(text, autoCommand); source == "extension" && ok {
+		c.runAutoHandoff(ctx, token, false)
+		return map[string]any{"action": "handled"}, nil
+	}
 	if source != "interactive" && source != "rpc" {
 		return nil, nil
 	}
-	text, _ := ev["text"].(string)
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "!") {
 		return nil, nil
@@ -234,6 +251,7 @@ func (c *controller) onInput(ctx sdk.Context, ev map[string]any) (any, error) {
 	// Any new user message invalidates a previously prepared session handoff packet and resets loop counters.
 	c.mu.Lock()
 	c.handoffPkg = nil
+	c.autoHandoff = nil
 	c.mu.Unlock()
 	c.loops.Reset()
 
@@ -368,7 +386,7 @@ func (c *controller) onBeforeAgentStart(ctx sdk.Context, ev map[string]any) (any
 	if brief := c.projectContextBrief(ctx, role); brief != "" {
 		parts = append(parts, brief)
 	}
-	parts = append(parts, "工具说明：switch_role 切角色；task_workflow 管理扁平任务队列；devflow_obs 回查被精简的大段输出；devflow_research 可在独立只读子会话做重型代码调查；session_handoff 准备跨会话交接包后由用户执行 /devflow fresh 切入新会话。")
+	parts = append(parts, "工具说明：switch_role 切角色；task_workflow 管理扁平任务队列；devflow_obs 回查被精简的大段输出；devflow_research 可在独立只读子会话做重型代码调查。"+c.handoffInstruction())
 	sections.Set("devflow", strings.Join(parts, "\n\n"))
 	return nil, nil
 }
@@ -422,6 +440,7 @@ func (c *controller) onToolCall(ctx sdk.Context, ev map[string]any) (any, error)
 	if toolName != policy.ToolSessionHandoff {
 		c.mu.Lock()
 		c.handoffPkg = nil
+		c.autoHandoff = nil
 		c.mu.Unlock()
 	}
 	return nil, nil
@@ -578,6 +597,11 @@ func (c *controller) command(ctx sdk.Context, args string) error {
 		return nil
 	case "fresh":
 		return c.runFreshHandoff(ctx)
+	case "_handoff":
+		c.runAutoHandoff(ctx, body, true)
+		return nil
+	case "recover-handoff":
+		return c.recoverHandoff(ctx, body)
 	case "resume":
 		return c.resumeCommand(ctx)
 	case "retry":
@@ -602,6 +626,8 @@ func (c *controller) statusSummary(ctx sdk.Context) string {
 	stopped := c.userStopRequested
 	wf := c.wf.Clone()
 	hasHandoff := c.handoffPkg != nil
+	autoPending := c.autoHandoff != nil && c.autoHandoff.packet != nil
+	transferred := c.transferred
 	hint := c.idleHintLocked()
 	c.mu.Unlock()
 
@@ -630,8 +656,17 @@ func (c *controller) statusSummary(ctx sdk.Context) string {
 	} else {
 		lines = append(lines, "工作流：无活动任务队列")
 	}
-	if hasHandoff {
+	if transferred != nil {
+		lines = append(lines, fmt.Sprintf("工作流 %s 已转出。仅在确认新会话未接手时，执行 /devflow recover-handoff %s 恢复队列，避免重复执行。", transferred.WorkflowID, transferred.WorkflowID))
+	}
+	if autoPending {
+		lines = append(lines, "跨会话交接：等待本轮正常结束后自动切换")
+	} else if hasHandoff {
 		lines = append(lines, "跨会话交接：已就绪（运行 /devflow fresh 确认并切换新会话）")
+	} else if c.canAutoHandoff {
+		lines = append(lines, fmt.Sprintf("工作流自动交接：已启用（上下文 ≥ %d%% 或工具主动交接）", autoWindowPercent))
+	} else {
+		lines = append(lines, "工作流自动交接：当前宿主不支持，任务将在原会话续派")
 	}
 	if detail := c.savings.detail(previewEnabled); detail != "" {
 		lines = append(lines, detail)

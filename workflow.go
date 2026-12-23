@@ -105,7 +105,7 @@ func (c *controller) taskWorkflowTool() sdk.ToolDefinition {
 					},
 				},
 				"taskId":            sdk.Schema{"type": "string", "description": "任务 ID（complete/block/retry）"},
-				"completionSummary": sdk.Schema{"type": "string", "description": "完成摘要（complete）"},
+				"completionSummary": sdk.Schema{"type": "string", "description": "完成摘要（complete），写明关键改动、文件、决定和遗留事项，供下一任务跨会话接手"},
 				"verification":      sdk.Schema{"type": "array", "items": sdk.Schema{"type": "string"}, "description": "实际执行的验证命令与结果（complete）"},
 				"reason":            sdk.Schema{"type": "string", "description": "阻塞原因（block）或重规划方向"},
 				"outcomeUnknown":    sdk.Schema{"type": "boolean", "description": "阻塞时副作用是否未知（block）"},
@@ -259,6 +259,7 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 		if wf.Status == workflow.StatusReplanning {
 			return "当前任务已完成，本轮结束后将切换架构师处理待定重规划。\n" + wf.Display(), nil
 		}
+		c.prepareAutoHandoff(wf, nil)
 		return workflowResult("当前任务已完成。", wf), nil
 
 	case "block":
@@ -362,6 +363,9 @@ func (c *controller) onAgentSettled(ctx sdk.Context, ev map[string]any) (any, er
 
 	// Auto-dispatch next ready task in the flat queue
 	if wf.NextReadyTask() != nil {
+		if lastStop == "stop" && c.queueAutoHandoff(ctx, expected, canResume) {
+			return nil, nil
+		}
 		c.dispatchNextTask(ctx, expected)
 	} else {
 		c.warnIfIdle(ctx)

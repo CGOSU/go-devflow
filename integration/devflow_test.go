@@ -126,6 +126,14 @@ type hostOptions struct {
 	install        bool
 }
 
+func setMockModel(t *testing.T, agent, url string) {
+	t.Helper()
+	models := fmt.Sprintf(`{"providers":{"devflowmock":{"baseUrl":"%s/v1","api":"openai-completions","apiKey":"mock-only","models":[{"id":"local","name":"local","contextWindow":32768,"maxTokens":2048}]}}}`, url)
+	if err := os.WriteFile(filepath.Join(agent, "models.json"), []byte(models), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func startHost(t *testing.T, dir, url string, opts hostOptions) *pigHost {
 	t.Helper()
 	bin := os.Getenv("PIG_BIN")
@@ -140,10 +148,7 @@ func startHost(t *testing.T, dir, url string, opts hostOptions) *pigHost {
 	if err := os.MkdirAll(agent, 0700); err != nil {
 		t.Fatal(err)
 	}
-	models := fmt.Sprintf(`{"providers":{"devflowmock":{"baseUrl":"%s/v1","api":"openai-completions","apiKey":"mock-only","models":[{"id":"local","name":"local","contextWindow":32768,"maxTokens":2048}]}}}`, url)
-	if err := os.WriteFile(filepath.Join(agent, "models.json"), []byte(models), 0600); err != nil {
-		t.Fatal(err)
-	}
+	setMockModel(t, agent, url)
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	t.Cleanup(cancel)
 
@@ -227,7 +232,13 @@ func startHost(t *testing.T, dir, url string, opts hostOptions) *pigHost {
 
 func (h *pigHost) sendCommand(id, cmd, expectNotify string) {
 	h.t.Helper()
-	if err := h.in.Encode(map[string]string{"type": "prompt", "id": id, "message": cmd}); err != nil {
+	h.runCommand(map[string]string{"type": "prompt", "id": id, "message": cmd}, expectNotify)
+}
+
+func (h *pigHost) runCommand(command map[string]string, expectNotify string) {
+	h.t.Helper()
+	id := command["id"]
+	if err := h.in.Encode(command); err != nil {
 		h.t.Fatal(err)
 	}
 	notified, responded := expectNotify == "", false
@@ -282,8 +293,7 @@ func (h *pigHost) promptAndWaitRuns(id, message string, expectedRuns int) {
 			h.t.Fatal(err)
 		}
 		if e.Type == "extension_ui_request" && e.Method == "confirm" {
-			_ = h.in.Encode(map[string]any{"type": "extension_ui_response", "id": e.ID, "confirmed": true})
-			continue
+			h.t.Fatalf("%s requested confirmation during automatic execution: %s", id, h.lines.Text())
 		}
 		if e.Type == "extension_error" {
 			h.t.Fatalf("%s extension_error: %s", id, h.lines.Text())
@@ -523,7 +533,13 @@ func TestFirstPassPreviewAndObsRecall(t *testing.T) {
 	h.sendCommand("obs_st", "/devflow status", "省 Token（首轮预览）：已精简 1 次")
 }
 
-func (h *pigHost) sessionTokens() int {
+type sessionStats struct {
+	SessionID   string `json:"sessionId"`
+	SessionFile string `json:"sessionFile"`
+	Tokens      struct{ Total int }
+}
+
+func (h *pigHost) sessionStats() sessionStats {
 	h.t.Helper()
 	if err := h.in.Encode(map[string]string{"id": "stats", "type": "get_session_stats"}); err != nil {
 		h.t.Fatal(err)
@@ -532,9 +548,7 @@ func (h *pigHost) sessionTokens() int {
 		var e struct {
 			ID      string
 			Success bool
-			Data    struct {
-				Tokens struct{ Total int }
-			}
+			Data    sessionStats
 		}
 		if err := json.Unmarshal(h.lines.Bytes(), &e); err != nil {
 			h.t.Fatal(err)
@@ -543,11 +557,11 @@ func (h *pigHost) sessionTokens() int {
 			if !e.Success {
 				h.t.Fatal(h.lines.Text())
 			}
-			return e.Data.Tokens.Total
+			return e.Data
 		}
 	}
 	h.t.Fatal("host exited before returning session stats")
-	return 0
+	return sessionStats{}
 }
 
 func TestFreshSessionHandoffAndResearchSubagent(t *testing.T) {
@@ -591,7 +605,7 @@ func TestFreshSessionHandoffAndResearchSubagent(t *testing.T) {
 		t.Fatalf("expected research subagent conclusion, got: %s", researchResult)
 	}
 	// Four main turns and two research turns, each billed 48 mock tokens.
-	if got, want := h.sessionTokens(), (4+2)*48; got != want {
+	if got, want := h.sessionStats().Tokens.Total, (4+2)*48; got != want {
 		t.Fatalf("session tokens including research = %d, want %d", got, want)
 	}
 	h.sendCommand("fresh1", "/devflow fresh", "已切换到新会话")
@@ -679,16 +693,222 @@ func (h *pigHost) expectIdleWarning(want string) {
 	h.t.Fatalf("missing idle warning %q before %s", want, h.lines.Text())
 }
 
-func TestThresholdBetweenTasks(t *testing.T) {
-	dir := t.TempDir()
+func setAgentSettings(t *testing.T, dir, settings string) {
+	t.Helper()
 	agent := filepath.Join(dir, "agent")
 	if err := os.MkdirAll(agent, 0700); err != nil {
 		t.Fatal(err)
 	}
-	settings := []byte(`{"compaction":{"enabled":true,"keepRecentTokens":512,"reserveTokens":10000}}`)
-	if err := os.WriteFile(filepath.Join(agent, "settings.json"), settings, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(agent, "settings.json"), []byte(settings), 0600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func checkHandoffSession(t *testing.T, before, after sessionStats) {
+	t.Helper()
+	log, err := os.ReadFile(after.SessionFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var boundID, status string
+	for line := range bytes.Lines(log) {
+		var entry struct {
+			Type, ParentSession, CustomType string
+			Data                            json.RawMessage
+		}
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry.Type == "session" && entry.ParentSession != before.SessionFile {
+			t.Errorf("parent session = %q, want %q", entry.ParentSession, before.SessionFile)
+		}
+		if entry.CustomType == "devflow.workflow.v2" {
+			var wf struct{ SessionID, Status string }
+			if err := json.Unmarshal(entry.Data, &wf); err != nil {
+				t.Fatal(err)
+			}
+			boundID, status = wf.SessionID, wf.Status
+		}
+	}
+	if boundID != after.SessionID || status != "completed" {
+		t.Errorf("last persisted workflow has session %q and status %q, want %q completed", boundID, status, after.SessionID)
+	}
+}
+
+type handoffCase struct {
+	name         string
+	promptTokens int
+	tool         bool
+	oversize     bool
+	wantNew      bool
+}
+
+func startAutoHandoffLLM(t *testing.T, tt handoffCase) *httptest.Server {
+	t.Helper()
+	return startMockLLM(t, func(step int, req mockReq) sseReply {
+		if tt.tool && step >= 5 {
+			if step == 5 {
+				return tc("handoff", "session_handoff", `{"goal":"交付查询接口","decisions":[{"statement":"采用游标分页","status":"confirmed"}]}`)
+			}
+			step-- // Rejoin the same sequence after the optional tool call.
+		}
+		switch step {
+		case 1:
+			return tc("a1", "switch_role", `{"role":"architect"}`)
+		case 2:
+			return tc("a2", "task_workflow", `{"action":"plan","summary":"交付查询接口","constraints":["保持兼容"],"orchestration":"required","tasks":[{"id":"T1","role":"developer-test","task":"开发"},{"id":"T2","role":"docs-commit","task":"文档","dependsOn":["T1"]}]}`)
+		case 3:
+			return sseReply{Text: "OLD_SESSION_MARKER"}
+		case 4:
+			if !strings.Contains(fmt.Sprint(req.Messages), "任务派发 · T1") {
+				t.Error("expected T1 to be dispatched after planning")
+			}
+			summary := "已实现分页查询"
+			if tt.oversize {
+				summary += strings.Repeat("x", 32<<10)
+			}
+			return tc("a4", "task_workflow", fmt.Sprintf(`{"action":"complete","taskId":"T1","completionSummary":%q,"verification":["QUERY_TEST_PASS"]}`, summary))
+		case 5:
+			return sseReply{Text: "开发完成", PromptTokens: tt.promptTokens}
+		case 6:
+			messages := fmt.Sprint(req.Messages)
+			if !strings.Contains(messages, "任务派发 · T2 · 角色 文档提交") {
+				t.Error("expected T2 immediately after T1")
+			}
+			if strings.Contains(messages, "OLD_SESSION_MARKER") == tt.wantNew {
+				t.Errorf("unexpected conversation history for wantNew=%t", tt.wantNew)
+			}
+			if tt.wantNew {
+				for _, want := range []string{"DevFlow 跨会话交接背景", "交付查询接口", "保持兼容", "已实现分页查询", "QUERY_TEST_PASS"} {
+					if !strings.Contains(messages, want) {
+						t.Errorf("missing %q in automatic handoff", want)
+					}
+				}
+			}
+			if tt.wantNew && tt.tool && !strings.Contains(messages, "采用游标分页") {
+				t.Error("missing decision from session_handoff")
+			}
+			return tc("a6", "task_workflow", `{"action":"complete","taskId":"T2","completionSummary":"文档已完成"}`)
+		case 7:
+			if got := lastToolResultText(req); !strings.Contains(got, "工作流全部任务已完成") {
+				t.Errorf("T2 completion failed: %s", got)
+			}
+		default:
+			t.Errorf("unexpected model request %d", step)
+		}
+		return sseReply{Text: "HANDOFF_FINISHED"}
+	})
+}
+
+func TestWorkflowAutoHandoff(t *testing.T) {
+	// The unmodified 0.9.5 host must keep dispatching in the same session.
+	patched := os.Getenv("DEVFLOW_BUILT") == "1" || os.Getenv("DEVFLOW_PATCHED") == "1"
+	for _, tt := range []handoffCase{
+		{name: "high", promptTokens: 30000, wantNew: patched},
+		{name: "low", promptTokens: 1000},
+		{name: "tool", promptTokens: 1000, tool: true, wantNew: patched},
+		{name: "oversize", promptTokens: 30000, oversize: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// Isolate DevFlow's own decision from PiG's automatic compaction.
+			setAgentSettings(t, dir, `{"compaction":{"enabled":false}}`)
+			srv := startAutoHandoffLLM(t, tt)
+			h := startHost(t, dir, srv.URL, hostOptions{persistSession: true})
+			before := h.sessionStats()
+			h.promptAndWaitRuns("auto", "开始工作", 3)
+			after := h.sessionStats()
+			if before.SessionID == "" || after.SessionID == "" || (after.SessionID != before.SessionID) != tt.wantNew {
+				t.Fatalf("session ID %q → %q, wantNew=%t", before.SessionID, after.SessionID, tt.wantNew)
+			}
+			h.sendCommand("status", "/devflow status", "已完成 · 2/2")
+			if tt.wantNew {
+				h.runCommand(map[string]string{"id": "original", "type": "switch_session", "sessionPath": before.SessionFile}, "")
+				if got := h.sessionStats().SessionID; got != before.SessionID {
+					t.Fatalf("reopened session = %q, want %q", got, before.SessionID)
+				}
+				h.sendCommand("old-status", "/devflow status", "无活动任务队列")
+				checkHandoffSession(t, before, after)
+			}
+		})
+	}
+}
+
+func TestRepeatedWorkflowHandoffs(t *testing.T) {
+	if os.Getenv("DEVFLOW_BUILT") != "1" && os.Getenv("DEVFLOW_PATCHED") != "1" {
+		t.Skip("requires a host supporting automatic session replacement")
+	}
+	dir := t.TempDir()
+	setAgentSettings(t, dir, `{"compaction":{"enabled":false}}`)
+	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
+		messages := fmt.Sprint(req.Messages)
+		switch step {
+		case 1:
+			return tc("role", "switch_role", `{"role":"architect"}`)
+		case 2:
+			return tc("plan", "task_workflow", `{"action":"plan","summary":"发布","tasks":[{"role":"developer-test","task":"开发"},{"role":"developer-test","task":"测试"},{"role":"docs-commit","task":"文档"}]}`)
+		case 3:
+			return sseReply{Text: "PLAN_MARKER"}
+		case 4, 6, 8:
+			id := fmt.Sprintf("T%d", step/2-1)
+			if !strings.Contains(messages, "任务派发 · "+id) ||
+				(step >= 6 && (strings.Contains(messages, "PLAN_MARKER") || !strings.Contains(messages, "check-T1"))) ||
+				(step == 8 && (strings.Contains(messages, "MESSAGE_7") || !strings.Contains(messages, "check-T2"))) {
+				t.Errorf("incorrect dispatch or conversation history on %s", id)
+			}
+			return tc("finish-"+id, "task_workflow", fmt.Sprintf(`{"action":"complete","taskId":"%[1]s","completionSummary":"完成 %[1]s","verification":["check-%[1]s"]}`, id))
+		case 5, 7, 9:
+			return sseReply{Text: fmt.Sprintf("MESSAGE_%d", step), PromptTokens: 26000}
+		default:
+			t.Errorf("unexpected request after final task: %d", step)
+			return sseReply{Text: "end"}
+		}
+	})
+	h := startHost(t, dir, srv.URL, hostOptions{persistSession: true})
+	h.promptAndWaitRuns("repeat", "开始", 4)
+	h.sendCommand("end", "/devflow status", "已完成 · 3/3")
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(h.sessionStats().SessionFile), "*.jsonl"))
+	if err != nil || len(files) != 3 {
+		t.Fatalf("want one session per task, got %v, %v", files, err)
+	}
+}
+
+func TestInterruptedTransferRecovery(t *testing.T) {
+	// A crash after shutdown can leave just the outgoing log. Reopening it
+	// cannot tell whether the new session has already started this task.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "source.jsonl")
+	log := fmt.Sprintf(`{"type":"session","version":3,"id":"source","timestamp":"2026-01-01T00:00:00Z","cwd":%q}
+{"type":"custom","id":"abba0001","parentId":null,"timestamp":"2026-01-01T00:00:01Z","customType":"devflow.workflow.v2","data":{"version":2,"workflowId":"wf_test","sessionId":"source","summary":"交接","status":"running","tasks":[{"id":"T1","role":"developer-test","task":"开发","status":"completed","completionSummary":"完成"},{"id":"T2","role":"docs-commit","task":"文档","status":"pending","dependsOn":["T1"]}]}}
+{"type":"custom","id":"abba0002","parentId":"abba0001","timestamp":"2026-01-01T00:00:02Z","customType":"devflow.workflow.transferred.v2","data":"wf_test"}
+`, dir)
+	if err := os.WriteFile(path, []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
+		if step == 1 {
+			if !strings.Contains(fmt.Sprint(req.Messages), "任务派发 · T2") {
+				t.Error("recovery should continue with the pending task")
+			}
+			return tc("finish", "task_workflow", `{"action":"complete","taskId":"T2","completionSummary":"完成文档"}`)
+		}
+		if step != 2 {
+			t.Error("unexpected replay after recovery")
+		}
+		return sseReply{Text: "完成"}
+	})
+	h := startHost(t, dir, srv.URL, hostOptions{persistSession: true})
+	h.runCommand(map[string]string{"id": "source", "type": "switch_session", "sessionPath": path}, "")
+	h.sendCommand("status", "/devflow status", "/devflow recover-handoff wf_test")
+	h.sendCommand("wrong", "/devflow recover-handoff wrong", "没有可恢复")
+	h.promptAndWaitRuns("recover", "/devflow recover-handoff wf_test", 1)
+	h.sendCommand("done", "/devflow status", "已完成 · 2/2")
+	h.sendCommand("again", "/devflow recover-handoff wf_test", "没有可恢复")
+}
+
+func TestThresholdBetweenTasks(t *testing.T) {
+	dir := t.TempDir()
+	setAgentSettings(t, dir, `{"compaction":{"enabled":true,"keepRecentTokens":512,"reserveTokens":10000}}`)
 	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
 		switch step {
 		case 1:
@@ -716,6 +936,12 @@ func TestThresholdBetweenTasks(t *testing.T) {
 		}
 	})
 	h := startHost(t, dir, srv.URL, hostOptions{persistSession: true})
+	before := h.sessionStats()
 	h.promptAndWaitRuns("wf", "开始工作", 3)
 	h.sendCommand("status", "/devflow status", "已完成 · 2/2")
+	if os.Getenv("DEVFLOW_BUILT") == "1" {
+		if after := h.sessionStats(); after.SessionID == before.SessionID {
+			t.Fatal("threshold compaction at a completed task should transfer the queue")
+		}
+	}
 }
