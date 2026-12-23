@@ -2,6 +2,7 @@ package sol
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"testing"
@@ -29,6 +30,7 @@ func TestPreviewCacheBatches(t *testing.T) {
 		previews = append(previews, text)
 	}
 	var previous []string
+	cuts, packed := 0, 0
 	for n := 1; n <= len(previews); n++ {
 		var msgs []any
 		for i, p := range previews[:n] {
@@ -37,17 +39,17 @@ func TestPreviewCacheBatches(t *testing.T) {
 		// A failed attempt and repeated hook invocations do not advance the batch.
 		msgs = append(msgs, message{"role": "assistant", "stopReason": "error"})
 		got := a.Project(msgs)
-		want := 0
-		if n >= 3 {
-			want = 1 + ((n-3)/6)*6
+		if got.Previews != packed {
+			cuts++
+			packed = got.Previews
 		}
-		if got.Previews != want || got.Reads != 0 {
-			t.Fatalf("after %d responses: %+v, want %d previews", n, got, want)
+		if (n <= 3 && packed != 0) || got.Reads != 0 {
+			t.Fatalf("a single old preview cannot pay for the next large cached read: %+v", got)
 		}
 		var next []string
 		for i, p := range previews[:n] {
 			text := singleText(msgs[2*i+1].(message))
-			if (i < want) != (len(text) < len(p)) || !utf8.ValidString(text) {
+			if (i < packed) != (len(text) < len(p)) || !utf8.ValidString(text) {
 				t.Fatalf("bad receipt %d after %d replies", i, n)
 			}
 			if i < len(previous) && previous[i] != p && text != previous[i] {
@@ -56,6 +58,75 @@ func TestPreviewCacheBatches(t *testing.T) {
 			next = append(next, text)
 		}
 		previous = next
+	}
+	if packed < 10 || cuts >= packed {
+		t.Fatalf("dense reads not coalesced: %d cuts for %d previews", cuts, packed)
+	}
+}
+
+func projectCopy(a *Archive, history []any) Projection {
+	copied := make([]any, len(history))
+	for i, m := range history {
+		copied[i] = maps.Clone(m.(message))
+	}
+	return a.Project(copied)
+}
+
+func TestPreviewRebuildCost(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		suffix int
+		rate   float64
+		cached int
+		want   int
+	}{
+		{"small suffix", 50, .05, 6000, 1},
+		{"large cached suffix", 5000, .05, 6000, 0},
+		{"last request cold can still be reused", 5000, 0, 0, 0},
+		{"expensive cache reads", 5000, .5, 6000, 1},
+		{"window pressure", 5000, .05, 7499, 1},
+		{"pressure still protects a long prefix", 60000, .05, 8000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a Archive
+			a.RememberModel("p", "test", 10000, 8, .4)
+			preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+			first := exchange("big", "read", preview, nil)
+			history := append(first, exchange("suffix", "bash", strings.Repeat("x", tc.suffix), nil)...)
+			last := exchange("new", "bash", strings.Repeat("new", 4000), nil)
+			reply := last[0].(message)
+			reply["provider"], reply["model"] = "p", "test"
+			reply["usage"] = message{"input": 1, "cacheRead": tc.cached, "cost": message{"input": 1, "cacheRead": tc.rate * float64(tc.cached)}}
+			history = append(history, last...)
+			if got := projectCopy(&a, history); got.Previews != tc.want {
+				t.Fatalf("got %+v, want %d previews", got, tc.want)
+			}
+			a.RememberModel("p", "other", 100, 1, 1)
+			if tc.want == 1 && projectCopy(&a, append(history, message{"role": "assistant", "stopReason": "stop", "model": "other"})).Previews != 1 {
+				t.Fatal("extending history undid a cut")
+			}
+		})
+	}
+}
+
+func TestHandoffCombinesCutsWithoutExtendingTheInvalidatedPrefix(t *testing.T) {
+	var a Archive
+	preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+	history := exchange("old", "read", preview, nil)
+	history = append(history, exchange("old-cost", "bash", strings.Repeat("x", 10000), nil)...)
+	history = append(history, message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]"})
+	history = append(history, exchange("evidence", "read", strings.Repeat("x", 3500), nil)...)
+	next, _, _, _ := a.Store("read", strings.Repeat("y", 9000), false)
+	history = append(history, exchange("recent", "read", next, nil)...)
+	history = append(history, exchange("cost", "bash", strings.Repeat("x", 10000), nil)...)
+	history = append(history, exchange("done", "task_workflow", "工作流全部任务已完成！", message{"action": "complete", "taskId": "T1", "completionSummary": "已验证"})...)
+	history = append(history, message{"role": "assistant", "stopReason": "stop"})
+	if got := projectCopy(&a, history); got != (Projection{}) {
+		t.Fatalf("changed final reply before continuation: %+v", got)
+	}
+	history = append(history, message{"role": "user", "content": "再检查一次"})
+	if got := a.Project(history); got.Previews != 1 || got.Reads != 1 || singleText(history[1].(message)) != preview {
+		t.Fatalf("expected only the overlapping L2 preview and completed read: %+v", got)
 	}
 }
 
@@ -66,6 +137,7 @@ func TestProjectReadScope(t *testing.T) {
 	role := exchange("role", "switch_role", "已确认职责", message{"role": "architect"})
 	dispatch := message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]\n约束"}
 	done := exchange("done", "task_workflow", "当前任务已完成。", message{"action": "complete", "taskId": "T1", "completionSummary": "已验证"})
+	next := []any{message{"role": "assistant", "stopReason": "stop"}, message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T2 · 角色 文档提交]"}}
 	for _, tc := range []struct {
 		name          string
 		before, after []any
@@ -85,6 +157,10 @@ func TestProjectReadScope(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			read := exchange("op", tc.tool, text, nil)
 			msgs := append(append(tc.before, read...), tc.after...)
+			if got := projectCopy(&a, msgs); got.Reads != 0 {
+				t.Fatalf("rewritten before dispatch: %+v", got)
+			}
+			msgs = append(msgs, next...)
 			before := reflect.ValueOf(read[1]).Pointer()
 			got := a.Project(msgs)
 			short := singleText(read[1].(message))

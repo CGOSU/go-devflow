@@ -136,7 +136,7 @@ func TestCompletedTaskProjectsReadOnDispatch(t *testing.T) {
 			return tc("role", "switch_role", `{"role":"architect"}`)
 		case 2:
 			return tc("plan", "task_workflow", `{"action":"plan","summary":"核验并记录","orchestration":"required","tasks":[{"id":"T1","role":"developer-test","task":"核验"},{"id":"T2","role":"docs-commit","task":"记录","dependsOn":["T1"]}]}`)
-		case 3, 6:
+		case 3:
 			return sseReply{Text: "ready"}
 		case 4:
 			return tc("note", "read", `{"path":"note.txt"}`)
@@ -145,6 +145,11 @@ func TestCompletedTaskProjectsReadOnDispatch(t *testing.T) {
 				t.Error("active task lost its read result")
 			}
 			return tc("finish1", "task_workflow", `{"action":"complete","taskId":"T1","completionSummary":"NOTE_CONFIRMED","verification":["NOTE_TEST_PASS"]}`)
+		case 6:
+			if !strings.Contains(receipt(req, "note"), marker) {
+				t.Error("T1 completion invalidated the cached read before T2 dispatch")
+			}
+			return sseReply{Text: "ready"}
 		case 7:
 			text := fmt.Sprint(req.Messages)
 			for _, want := range []string{"任务派发 · T2", "NOTE_CONFIRMED", "NOTE_TEST_PASS"} {

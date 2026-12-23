@@ -148,6 +148,7 @@ type Archive struct {
 	bytes    int
 	dir      string
 	nextSlot int
+	models   map[modelKey]cachePolicy
 }
 
 func EligibleSize(n int, architect bool) bool {

@@ -49,6 +49,7 @@ func (a *Archive) openDir() *os.Root {
 func (a *Archive) Open(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.models = nil
 	a.items, a.bytes, a.nextSlot, a.dir = nil, 0, 0, dir
 	if dir == "" {
 		return

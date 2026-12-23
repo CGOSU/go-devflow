@@ -5,12 +5,7 @@ import (
 	"strings"
 )
 
-const (
-	previewSends = 2
-	// Changing an earlier tool result invalidates the cached suffix. Coalesce
-	// consecutive previews after the first cut instead of moving it every turn.
-	batchInterval = 6
-)
+const previewSends = 2
 
 // Projection measures only the additional reduction on one outgoing request.
 type Projection struct {
@@ -19,10 +14,11 @@ type Projection struct {
 
 type observation struct {
 	message        map[string]any
+	offset         int
 	id, tool, text string
 }
 
-func (p *Projection) shorten(o observation, item Item, preview bool) {
+func receipt(o observation, item Item, preview bool) string {
 	body := o.text
 	if preview {
 		// Omit the L1 size report and lookup instructions from the excerpt.
@@ -31,13 +27,16 @@ func (p *Projection) shorten(o observation, item Item, preview bool) {
 	}
 	const edge = 192
 	if len(body) <= 2*edge {
-		return
+		return ""
 	}
 	head, tail := boundary(body, edge), boundary(body, len(body)-edge)
-	short := fmt.Sprintf("[DevFlow · %s · 原文 %d B · devflow_obs({action:\"recall\",id:%q})]\n%s\n…\n%s",
+	return fmt.Sprintf("[DevFlow · %s · 原文 %d B · devflow_obs({action:\"recall\",id:%q})]\n%s\n…\n%s",
 		o.tool, item.Bytes, item.ID, body[:head], body[tail:])
-	if len(short) >= len(o.text) {
-		return
+}
+
+func (p *Projection) shorten(o observation, short string, preview bool) bool {
+	if short == "" || len(short) >= len(o.text) {
+		return false
 	}
 	// Never replace the message itself. PiG uses message identity to restore
 	// interleaved system messages and tool declarations at their old offsets.
@@ -48,6 +47,7 @@ func (p *Projection) shorten(o observation, item Item, preview bool) {
 	} else {
 		p.Reads++
 	}
+	return true
 }
 
 // A scope starts at a host dispatch or a successful role assignment. Reads
@@ -94,25 +94,25 @@ func singleText(m map[string]any) string {
 func (a *Archive) Project(messages []any) Projection {
 	var stats Projection
 	var scope readScope
-	var replies int
-	for _, raw := range messages {
-		m, _ := raw.(map[string]any)
-		if validReply(m) {
-			replies++
-		}
-	}
-
+	var plan cachePlan
+	models := a.policies()
 	calls := make(map[string]map[string]any)
-	seen, batch := 0, -batchInterval
 	for _, raw := range messages {
 		m, _ := raw.(map[string]any)
+		pos := plan.offset
+		plan.offset += messageBytes(m)
 		switch m["role"] {
 		case "assistant":
 			clear(calls)
 			if !validReply(m) {
 				continue
 			}
-			seen++
+			plan.apply(a, &stats)
+			plan.seen++
+			plan.cachedEnd = pos
+			provider, _ := m["provider"].(string)
+			model, _ := m["model"].(string)
+			plan.ratio, plan.pressure = models[modelKey{provider, model}].budget(m)
 			blocks, _ := m["content"].([]any)
 			for _, block := range blocks {
 				call, _ := block.(map[string]any)
@@ -120,12 +120,16 @@ func (a *Archive) Project(messages []any) Projection {
 					calls[id] = call
 				}
 			}
+		case "user":
+			plan.waiting = false
 		case "custom":
 			switch m["customType"] {
 			case "devflow.task":
+				plan.waiting = false
 				dispatch, _ := m["content"].(string)
 				scope = readScope{dispatch: dispatch}
 			case "devflow.replan":
+				plan.waiting = false
 				scope = readScope{architect: true}
 			}
 		case "toolResult":
@@ -143,6 +147,7 @@ func (a *Archive) Project(messages []any) Projection {
 			args, _ := call["arguments"].(map[string]any)
 			switch tool {
 			case "switch_role":
+				plan.waiting = false
 				// A running task may re-confirm its assigned role after recovery.
 				// The next dispatch, not this confirmation, starts a new attempt.
 				if architect := args["role"] == "architect"; scope.architect != architect {
@@ -150,34 +155,27 @@ func (a *Archive) Project(messages []any) Projection {
 				}
 			case "task_workflow":
 				if scope.closes(args, text) {
-					for _, o := range scope.reads {
-						if item, ok := a.StoreHistory(o.id, o.tool, o.text); ok {
-							stats.shorten(o, item, false)
-						}
-					}
+					plan.waiting = true
+					plan.closed = append(plan.closed, scope.reads...)
 					scope = readScope{}
 				} else if args["action"] == "block" {
 					scope = readScope{}
 				}
 			case "read", "ls", "grep", "find", "bash":
-				o := observation{message: m, id: id, tool: tool, text: text}
+				o := observation{message: m, offset: pos, id: id, tool: tool, text: text}
 				if strings.HasPrefix(text, "[DevFlow 已精简 ") {
 					item, ok := a.MatchPreview(tool, text)
 					if !ok {
 						continue // Do not re-archive a preview as if it were the original.
 					}
-					if due := seen + previewSends; due > batch {
-						batch = max(due, batch+batchInterval)
-					}
-					if batch <= replies {
-						stats.shorten(o, item, true)
-					}
+					plan.pending = append(plan.pending, previewCut{o, receipt(o, item, true), plan.seen + previewSends})
 				} else if tool != "bash" && (scope.dispatch != "" || scope.architect) && len(text) >= HistoryThreshold {
 					scope.reads = append(scope.reads, o)
 				}
 			}
 		}
 	}
+	plan.apply(a, &stats)
 	return stats
 }
 

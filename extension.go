@@ -173,6 +173,9 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 	e.OnEvent("context", func(ctx sdk.Context, ev map[string]any) (any, error) {
 		var stats sol.Projection
 		if messages, ok := ev["messages"].([]any); ok && c.observationEnabled(ctx) {
+			if model, err := ctx.GetModelInfo(); err == nil && model != nil {
+				c.obs.RememberModel(model.Provider, model.ID, model.ContextWindow, model.InputCostPer1M, model.CacheReadCostPer1M)
+			}
 			stats = c.obs.Project(messages)
 		}
 		c.savings.setProjection(stats)
