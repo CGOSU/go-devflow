@@ -79,11 +79,14 @@ mise run build
 
 ```sh
 pi-usage --update
+pi-usage today --details
 pi-usage 7d --group-by project
 pi-usage all --project StratGauge --group-by workflow
 pi-usage all --workflow wf_123456789abc --json
 pi-usage 2026-12-01 2026-12-23 --model provider/model --group-by date --output bill.svg
 ```
+
+报表顶部显示筛选条件、总 Token、费用、输入缓存命中率和执行时间。输入缓存条表示缓存读取占全部输入的比例，分组条表示该组占筛选结果总 Token 的比例。终端会根据可用宽度调整显示列，使用 `--details` 可展开各组的读写量和费用明细。可用 `COLUMNS=80 pi-usage` 指定列宽，`NO_COLOR=1` 关闭颜色。重定向时默认输出无颜色的 100 列文本。
 
 - **数据与缓存**。默认扫描 `~/.pig/agent/sessions` 下的会话和项目一级子目录。支持 `PIG_CODING_AGENT_DIR`、`PIG_CODING_AGENT_SESSION_DIR` 及原 Pi 同名的 `PI_*` 变量。新缓存默认为 agent 目录下的 `pi-usage.json`，只存统计和索引所需字段，不保存提示词、回复正文或工具输出。首次运行从 JSONL 建库，一小时后或跨本地日期自动检查，`--update` 立即增量刷新。可用 `--db` 或 `PI_USAGE_DB` 指定独立缓存。旧的 DuckDB 数据库保持原样，只有数据库而没有源日志的记录无法重建。
 - **用量与费用**。统计助手、工具、压缩摘要、分支摘要和子代理用量，分叉复制的相同记录只计一次。输入缓存命中率为 `cacheRead / (input + cacheRead + cacheWrite)`。费用取自日志，区分服务商上报、估算和缺价。缓存节省用同次请求的普通输入单价计算读写缓存的等价成本，再扣除实际记录的读写费用。缺少单价时显示可估算的请求数。负值表示写入成本高于节省额。

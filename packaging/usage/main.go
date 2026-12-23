@@ -110,6 +110,7 @@ func run(args []string, now time.Time, out io.Writer) error {
 		return err
 	}
 	s := summarize(events, f, stats.CheckedAt)
+	s.selection = selectionLabel(f)
 	switch {
 	case f.JSON:
 		return json.NewEncoder(out).Encode(s)
@@ -119,7 +120,8 @@ func run(args []string, now time.Time, out io.Writer) error {
 		}
 		_, err = fmt.Fprintln(out, "SVG 已生成", f.Output)
 	default:
-		_, err = fmt.Fprintln(out, formatReport(s))
+		file, _ := out.(*os.File)
+		_, err = fmt.Fprintln(out, formatReport(s, terminalColumns(file), useColor(file), f.Details))
 	}
 	return err
 }

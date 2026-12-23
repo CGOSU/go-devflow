@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/xml"
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -20,20 +22,26 @@ func reportSample() summary {
 }
 
 func TestFormatReport(t *testing.T) {
-	t.Setenv("NO_COLOR", "1")
 	s := reportSample()
-	report := formatReport(s)
+	s.selection = selectionLabel(options{Project: "StratGauge", Workflow: "wf_045c02f66a22"})
+	report := formatReport(s, 100, false, false)
 	for _, part := range []string{
-		version, s.Start, "会话 2", "$2.3500（混合来源）", "未计入 1 次", "$0.0453", "仅 1/2 次可估算",
-		"60.0%（300 / 500）", "L1 1,245", "L2 100", "L3 0", "1h 0m", "1m 15s", "2h 1m",
-		"Model", "Avg TPS", "12.6", "provider/<model>&\"", "Total", "缓存预估节省 / 模型等待",
+		version, s.Start, "StratGauge", "wf_045c02f66a22", "2 个会话", "$2.35", "费用（混合）", "未计入 1 次", "$0.0453", "1 / 2 次有基准价",
+		"60.00%", "300 / 500", "L1 1,245", "L2 100", "L3 0", "1h 00m 10s", "1m 15s", "2h 01m 00s",
+		"模型", "tok/s", "12.6", "provider/<model>&\"", "--details", "模型等待",
 	} {
 		if !strings.Contains(report, part) {
 			t.Errorf("report missing %q\n%s", part, report)
 		}
 	}
-	if strings.Contains(report, "\x1b") {
-		t.Error("terminal escape character in report")
+	if strings.Contains(report, "\x1b") || strings.Count(report, "provider/") != 1 {
+		t.Fatalf("unexpected escapes or repeated row: %q", report)
+	}
+	expanded := formatReport(s, 80, false, true)
+	for _, part := range []string{"缓存读 300", "缓存写 100", "费用 $2.3500", "预估节省 $0.0453"} {
+		if !strings.Contains(expanded, part) {
+			t.Errorf("details missing %q\n%s", part, expanded)
+		}
 	}
 }
 
@@ -42,20 +50,60 @@ func TestReportDistinguishesMissingData(t *testing.T) {
 	s.GroupBy = "workflow"
 	s.Total = row{Name: "交接任务", Calls: 1, CacheCalls: 1, UnpricedCalls: 1, L1Saved: 300}
 	s.Rows = []row{s.Total}
-	report := formatReport(s)
-	for _, part := range []string{"Workflow", "交接任务", "费用 未知", "缓存预估节省 未知", "L1 300", "L2 --", "L3 --", "缓存预估节省 / 活跃时间"} {
-		if !strings.Contains(report, part) {
-			t.Errorf("report missing %q\n%s", part, report)
+	for _, report := range []string{formatReport(s, 100, false, true), billSVG(s, time.Now())} {
+		for _, part := range []string{"工作流", "交接任务", "未知", "缺少基准价", "300", "旧日志仅记录 L1", "估算执行时间"} {
+			if !strings.Contains(report, part) {
+				t.Errorf("report missing %q", part)
+			}
+		}
+		if strings.Contains(report, "$0.00") || strings.Contains(report, "0.00%") {
+			t.Error("unknown price or denominator shown as zero")
 		}
 	}
-	if strings.Contains(report, "$0.0000") {
-		t.Error("unpriced call counted as free")
+	if hitRate(row{Input: 1}) != "0.00%" || hitRate(row{}) != "—" || costLabel(row{Calls: 1}) != "$0.00" || savingsCost(row{CacheSavings: -.025}) != "-$0.0250" {
+		t.Fatal("zero and missing data must be distinct")
+	}
+}
+
+func TestTerminalWidthsAndColor(t *testing.T) {
+	s := reportSample()
+	s.selection = selectionLabel(options{Project: "StratGauge", Workflow: "wf_045c02f66a22"})
+	long := s.Total
+	long.Name = "/用户/很长的中文项目名/\x1b[31m" + strings.Repeat("模型", 24) + "-a\u0301-017"
+	long.Input = 999999999
+	long.Tokens = 1234567891234
+	s.Rows = append(s.Rows, long)
+	before := append([]row(nil), s.Rows...)
+	esc := regexp.MustCompile("\x1b\\[[0-9;]*m")
+	for _, details := range []bool{false, true} {
+		for width := 24; width <= 152; width++ {
+			white := formatReport(s, width, false, details)
+			color := formatReport(s, width, true, details)
+			if !strings.Contains(color, "\x1b[") || esc.ReplaceAllString(color, "") != white {
+				t.Fatalf("color changed layout at %d", width)
+			}
+			for _, line := range strings.Split(white, "\n") {
+				if labelWidth(line) > width {
+					t.Fatalf("width %d: %d %q", width, labelWidth(line), line)
+				}
+			}
+			if !strings.Contains(white, "wf_045c02f66a22") || !strings.Contains(white, "StratGauge") || !strings.Contains(white, "-017") || !strings.Contains(white, "1,234,567,891,234") {
+				t.Fatalf("lost identity or count at %d\n%s", width, white)
+			}
+		}
+	}
+	if !reflect.DeepEqual(s.Rows, before) {
+		t.Fatal("mutated report data")
+	}
+	if labelWidth("项目，e\u0301") != 7 {
+		t.Error("bad display width")
 	}
 }
 
 func TestBillSVG(t *testing.T) {
 	s := reportSample()
-	s.Rows = append(s.Rows, row{Name: strings.Repeat("项目", 40) + "</text><script/>", Tokens: 2_566_300})
+	s.selection = selectionLabel(options{Project: "A&B", Workflow: "wf_123"})
+	s.Rows = append(s.Rows, row{Name: strings.Repeat("项目", 40) + "</text><script/>", Tokens: 2566300})
 	generated := time.Date(2026, 9, 22, 20, 18, 0, 0, time.UTC)
 	bill := billSVG(s, generated)
 	var root struct {
@@ -64,7 +112,7 @@ func TestBillSVG(t *testing.T) {
 	if err := xml.Unmarshal([]byte(bill), &root); err != nil {
 		t.Fatal(err)
 	}
-	for _, part := range []string{"每日 AI 对账单", "2026年9月22日", "20:18", "US$2.35", "&lt;model&gt;&amp;", "256.63万", "60.0%", "会话数", "L1 1,245", "1/2"} {
+	for _, part := range []string{"A&amp;B", "wf_123", "2026-09-22", "20:18", "$2.35", "&lt;model&gt;&amp;", "2,566,300", "60.00%", "2 个会话", "1,245", "1 / 2", "300 / 500", "1h 00m 10s"} {
 		if !strings.Contains(bill, part) {
 			t.Errorf("bill missing %q", part)
 		}
@@ -75,10 +123,14 @@ func TestBillSVG(t *testing.T) {
 	s.Rows = nil
 	s.Total = row{}
 	s.Start = "2026-09-01"
-	bill = billSVG(s, generated)
-	for _, part := range []string{"暂无模型用量记录", "2026-09-01 至 2026-09-22", "US$0.00"} {
-		if !strings.Contains(bill, part) {
-			t.Errorf("empty bill missing %q", part)
+	for _, empty := range []string{billSVG(s, generated), formatReport(s, 80, false, false)} {
+		for _, part := range []string{"暂无", "2026-09-01 至 2026-09-22", "pi-usage --update"} {
+			if !strings.Contains(empty, part) {
+				t.Errorf("empty report missing %q", part)
+			}
+		}
+		if strings.Contains(empty, "$0.00") {
+			t.Error("empty result reported as a free run")
 		}
 	}
 }

@@ -50,6 +50,7 @@ func TestParseArgs(t *testing.T) {
 			options{GroupBy: "workflow", Project: "/path with spaces", Model: "p/m", Workflow: "w1", JSON: true}},
 		{[]string{"--version"}, options{Start: "2024-03-01", End: "2024-03-01", GroupBy: "model", Version: true}},
 		{[]string{"--help"}, options{Start: "2024-03-01", End: "2024-03-01", GroupBy: "model", Help: true}},
+		{[]string{"all", "--details"}, options{GroupBy: "model", Details: true}},
 	} {
 		got, err := parseArgs(tc.args, now)
 		if err != nil || got != tc.want {
@@ -59,7 +60,7 @@ func TestParseArgs(t *testing.T) {
 	for _, args := range [][]string{
 		{"--unknown"}, {"-x"}, {"--group-by", "year"}, {"--db", "--update"},
 		{"--project="}, {"--workflow", " "}, {"--output"}, {"--output", "a.png"},
-		{"--output=a.svg", "--json"},
+		{"--output=a.svg", "--json"}, {"--details", "--json"}, {"--details", "--output=a.svg"},
 	} {
 		if _, err := parseArgs(args, now); err == nil {
 			t.Errorf("%q should have failed", args)

@@ -3,10 +3,11 @@ package main
 type options struct {
 	Start, End                                    string
 	GroupBy, Project, Model, Workflow, DB, Output string
-	Help, Version, Update, JSON                   bool
+	Help, Version, Update, JSON, Details          bool
 }
 
 type summary struct {
+	selection string // Display scope only. Keep the JSON report stable.
 	Start     string `json:"start"`
 	End       string `json:"end"`
 	GroupBy   string `json:"groupBy"`

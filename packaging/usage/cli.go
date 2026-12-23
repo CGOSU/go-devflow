@@ -20,6 +20,7 @@ YYYY-MM、YYYY-MM-DD、两个 YYYY-MM-DD（含首尾）或 all。
   --model <模型>     按 provider/model 或模型名筛选
   --workflow <ID>    按完整工作流 ID 筛选
   --update           立即刷新缓存（默认每小时或跨日后刷新）
+  --details          展开每组的输入、输出、缓存读写和费用明细
   --db <路径>        指定 JSON 统计缓存文件
   --output <路径>    导出 SVG 对账单
   --json             输出 JSON
@@ -34,11 +35,8 @@ sessions 会话目录和 pi-usage.json 统计缓存。
   pi-usage 2026-12 --project my-app --output bill.svg
   pi-usage all --group-by workflow --json`
 
-var groupNames = map[string]struct{ en, zh string }{
-	"model":    {"Model", "模型"},
-	"date":     {"Date", "日期"},
-	"project":  {"Project", "项目"},
-	"workflow": {"Workflow", "工作流"},
+var groupNames = map[string]string{
+	"model": "模型", "date": "日期", "project": "项目", "workflow": "工作流",
 }
 
 // The legacy CLI accepts flags interleaved with the two positional dates.
@@ -59,6 +57,8 @@ func parseArgs(args []string, now time.Time) (options, error) {
 			o.Version = true
 		case "--update":
 			o.Update = true
+		case "--details":
+			o.Details = true
 		case "--json":
 			o.JSON = true
 		default:
@@ -91,6 +91,9 @@ func parseArgs(args []string, now time.Time) (options, error) {
 	}
 	if o.Output != "" && o.JSON {
 		return o, errors.New("--output 和 --json 只能选择一项")
+	}
+	if o.Details && (o.Output != "" || o.JSON) {
+		return o, errors.New("--details 仅适用于终端报表")
 	}
 	if _, ok := groupNames[o.GroupBy]; !ok {
 		return o, errors.New("--group-by 只支持 model、date、project 或 workflow")
