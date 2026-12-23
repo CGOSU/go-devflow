@@ -6,15 +6,37 @@ import (
 
 	"devflow/internal/policy"
 	"devflow/internal/sol"
+	"devflow/internal/state"
 	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
+// In-memory PiG sessions leave no tool output behind on disk.
+func (c *controller) restoreObservations(ctx sdk.Context, sid string) {
+	if sid == "" {
+		return
+	}
+	trusted, err := ctx.IsProjectTrusted()
+	if err != nil || !trusted {
+		return
+	}
+	file, err := ctx.GetSessionFile()
+	if err != nil || file == nil || *file == "" {
+		return
+	}
+	dir, err := state.ObservationDir(ctx.Cwd(), sid, *file)
+	if err == nil {
+		c.obs.Open(dir)
+	}
+}
+
 func (c *controller) shouldPreviewTool(ctx sdk.Context, toolName string) bool {
-	switch toolName {
-	case "read", "grep", "find", "ls", "bash":
-	default:
+	if !sol.PreviewTool(toolName) {
 		return false
 	}
+	return c.observationEnabled(ctx)
+}
+
+func (c *controller) observationEnabled(ctx sdk.Context) bool {
 	trusted, err := ctx.IsProjectTrusted()
 	if err != nil || !trusted {
 		return false
@@ -31,7 +53,7 @@ func (c *controller) obsTool() sdk.ToolDefinition {
 		Name:          policy.ToolObs,
 		Label:         "回查归档",
 		ExecutionMode: "parallel",
-		Description:   "只读回查当前会话中被 DevFlow 首轮精简的大段工具输出。action 可选 list、search、recall。",
+		Description:   "只读回查当前会话中被 DevFlow 精简的工具原文。action 可选 list、search、recall。",
 		Parameters: sdk.Schema{
 			"type": "object",
 			"properties": map[string]any{

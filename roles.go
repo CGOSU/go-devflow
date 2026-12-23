@@ -199,6 +199,7 @@ func (c *controller) restoreSession(ctx sdk.Context, reason string) *workflow.St
 
 	entries, hasConversation := branchCustomEntries(ctx)
 	sid, _ := ctx.GetSessionID()
+	c.restoreObservations(ctx, sid)
 
 	var (
 		restoredRole     roles.Role

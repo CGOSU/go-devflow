@@ -22,10 +22,15 @@ import (
 )
 
 type mockReq struct {
+	Tools    json.RawMessage `json:"tools"`
 	Messages []struct {
 		Role       string `json:"role"`
 		Content    any    `json:"content"`
 		ToolCallID string `json:"tool_call_id"`
+		ToolCalls  []struct {
+			ID       string
+			Function json.RawMessage
+		} `json:"tool_calls"`
 	} `json:"messages"`
 }
 

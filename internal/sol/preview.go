@@ -1,8 +1,9 @@
-// Package sol provides first-pass ObservationPack previewing and in-memory recall.
+// Package sol provides ObservationPack previews and session-scoped recall.
 package sol
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 const (
 	maxArchiveBytes  = 16 << 20
 	maxItems         = 256
+	HistoryThreshold = 2 << 10
 	PreviewThreshold = 6 << 10
 	PreviewLimit     = 8 << 10
 	ArchiveLimit     = 4 << 20
@@ -125,10 +127,11 @@ func PreviewText(s, id, name string) string {
 }
 
 type Item struct {
-	ID    string `json:"id"`
-	Tool  string `json:"tool"`
-	Bytes int    `json:"bytes"`
-	text  string
+	ID      string `json:"id"`
+	Tool    string `json:"tool"`
+	Bytes   int    `json:"bytes"`
+	text    string
+	preview string
 }
 
 type PreviewUsage struct {
@@ -136,13 +139,15 @@ type PreviewUsage struct {
 	Shown    int
 }
 
-// Archive stores first-pass archived tool outputs for the active session.
+// Archive stores first-pass and historical tool outputs for the active session.
 // When capacity is full, new outputs are returned unabridged rather than
 // publishing a dead link or silently evicting live references.
 type Archive struct {
-	mu    sync.Mutex
-	items []Item
-	bytes int
+	mu       sync.Mutex
+	items    []Item
+	bytes    int
+	dir      string
+	nextSlot int
 }
 
 func EligibleSize(n int, architect bool) bool {
@@ -154,32 +159,83 @@ func EligibleSize(n int, architect bool) bool {
 }
 
 func (a *Archive) Reset() {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.items = nil
-	a.bytes = 0
+	a.Open("")
 }
 
 func (a *Archive) Store(tool, text string, architect bool) (preview string, item Item, usage PreviewUsage, ok bool) {
-	if !EligibleSize(len(text), architect) || !utf8.ValidString(text) {
+	if !PreviewTool(tool) || !EligibleSize(len(text), architect) || !utf8.ValidString(text) {
 		return "", Item{}, PreviewUsage{}, false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if len(a.items) >= maxItems || a.bytes+len(text) > maxArchiveBytes {
+	if a.nextSlot >= maxItems || a.bytes+len(text) > maxArchiveBytes {
 		return "", Item{}, PreviewUsage{}, false
 	}
-	var nonce [12]byte
-	_, _ = rand.Read(nonce[:])
-	id := fmt.Sprintf("df_%x", nonce)
+	key := "preview-" + rand.Text()
+	id := observationID(key, tool, text)
 	shown := PreviewText(text, id, tool)
 	if len(shown) >= len(text) {
 		return "", Item{}, PreviewUsage{}, false
 	}
-	item = Item{ID: id, Tool: tool, Bytes: len(text), text: text}
-	a.items = append(a.items, item)
-	a.bytes += len(text)
+	item = Item{ID: id, Tool: tool, Bytes: len(text), text: text, preview: shown}
+	if !a.addLocked(key, item) {
+		return "", Item{}, PreviewUsage{}, false
+	}
 	return shown, item, PreviewUsage{Original: len(text), Shown: len(shown)}, true
+}
+
+// MatchPreview compares the entire first-pass preview, including its
+// source tool. A df_ identifier in user-controlled text is not sufficient.
+func (a *Archive) MatchPreview(tool, preview string) (Item, bool) {
+	if a == nil || !strings.HasPrefix(preview, "[DevFlow 已精简 ") {
+		return Item{}, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, item := range a.items {
+		if item.Tool == tool && item.preview == preview {
+			return item, true
+		}
+	}
+	return Item{}, false
+}
+
+func PreviewTool(tool string) bool {
+	switch tool {
+	case "read", "grep", "ls", "find", "bash":
+		return true
+	}
+	return false
+}
+
+// StoreHistory reuses the same reference across projections and restarts.
+// The caller checks success, task ownership and eligibility for omission.
+func (a *Archive) StoreHistory(toolCallID, tool, text string) (Item, bool) {
+	if a == nil || toolCallID == "" || len(text) < HistoryThreshold || len(text) > ArchiveLimit || !utf8.ValidString(text) {
+		return Item{}, false
+	}
+	if !PreviewTool(tool) || tool == "bash" {
+		return Item{}, false
+	}
+	key := fmt.Sprintf("history-%x", sha256.Sum256([]byte(toolCallID)))
+	id := observationID(key, tool, text)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, item := range a.items {
+		if item.ID == id {
+			return item, item.Tool == tool && item.text == text
+		}
+	}
+	// Replaying a long branch must leave room for new first-pass previews.
+	// Previously published references above remain usable at capacity.
+	if a.nextSlot >= maxItems*3/4 || a.bytes+len(text) > maxArchiveBytes*3/4 {
+		return Item{}, false
+	}
+	item := Item{ID: id, Tool: tool, Bytes: len(text), text: text}
+	if !a.addLocked(key, item) {
+		return Item{}, false
+	}
+	return item, true
 }
 
 type Query struct {

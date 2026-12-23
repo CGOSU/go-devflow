@@ -170,6 +170,15 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 
 	// 5) Single unified tool_result pipeline (edit-guard + loop guard + first-pass preview)
 	e.OnEvent("tool_result", c.onToolResult)
+	e.OnEvent("context", func(ctx sdk.Context, ev map[string]any) (any, error) {
+		var stats sol.Projection
+		if messages, ok := ev["messages"].([]any); ok && c.observationEnabled(ctx) {
+			stats = c.obs.Project(messages)
+		}
+		c.savings.setProjection(stats)
+		// PiG's SDK sends in-place edits back without merging system messages.
+		return nil, nil
+	})
 
 	// 6) Agent activity, footer metrics & automatic workflow scheduling
 	e.OnEvent("agent_start", func(ctx sdk.Context, _ map[string]any) (any, error) {
@@ -693,6 +702,9 @@ func (c *controller) statusSummary(ctx sdk.Context) string {
 	}
 	if detail := c.savings.detail(previewEnabled); detail != "" {
 		lines = append(lines, detail)
+	}
+	if previewEnabled {
+		lines = append(lines, c.savings.projectionDetail())
 	}
 	return strings.Join(lines, "\n")
 }

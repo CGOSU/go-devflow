@@ -7,9 +7,10 @@ import (
 	"devflow/internal/sol"
 )
 
-// savingsMeter tracks first-pass ObservationPack preview token savings in the current session and turn.
+// Keep cumulative first-pass savings separate from the most recent request.
 type savingsMeter struct {
 	mu             sync.Mutex
+	projection     sol.Projection
 	previewCount   int
 	originalTokens int
 	previewTokens  int
@@ -28,12 +29,26 @@ func (m *savingsMeter) reset() {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.projection = sol.Projection{}
 	m.previewCount = 0
 	m.originalTokens = 0
 	m.previewTokens = 0
 	m.turnCount = 0
 	m.turnOriginal = 0
 	m.turnPreview = 0
+}
+
+func (m *savingsMeter) setProjection(p sol.Projection) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.projection = p
+}
+
+func (m *savingsMeter) projectionDetail() string {
+	m.mu.Lock()
+	p := m.projection
+	m.mu.Unlock()
+	return fmt.Sprintf("动态精简（最近一次请求）：历史预览 %d 条 · 工作流只读结果 %d 条 · 额外减少≈%s tok", p.Previews, p.Reads, formatTok(p.SavedBytes/4))
 }
 
 func (m *savingsMeter) beginTurn() {
