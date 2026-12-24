@@ -1,9 +1,11 @@
 package sol
 
 import (
+	"cmp"
 	"encoding/json"
 	"maps"
 	"math"
+	"slices"
 )
 
 // Keep each model's first known window and prices for this session. Replaying
@@ -101,72 +103,102 @@ func messageBytes(m map[string]any) int {
 	return overhead
 }
 
-type previewCut struct {
+type cacheCut struct {
 	o     observation
 	short string
-	ready int
+	ready int // zero for completed reads, otherwise the first eligible L2 reply count
 }
 
 type cachePlan struct {
-	pending                 []previewCut
-	closed                  []observation
+	pending                 []cacheCut
 	seen, offset, cachedEnd int
 	ratio                   float64
 	pressure                bool
 	waiting                 bool
 }
 
+// Completed reads become eligible together, interleaved with pending L2
+// previews. Score both in message order so overlapping rebuilds count once.
+func (c *cachePlan) closeReads(reads []observation) {
+	c.waiting = true
+	if len(reads) == 0 {
+		return
+	}
+	for _, o := range reads {
+		_, item := historyItem(o.id, o.tool, o.text)
+		c.pending = append(c.pending, cacheCut{o: o, short: receipt(o, item, false)})
+	}
+	slices.SortFunc(c.pending, func(a, b cacheCut) int {
+		return cmp.Compare(a.o.offset, b.o.offset)
+	})
+}
+
 // Only bytes already sent in the previous prompt need rebuilding. Its
 // assistant response and the newly produced tool results are still uncached.
 // Scan candidate suffixes newest first. Saving S bytes for R future reads
 // pays for rebuilding B remaining bytes if R*S > B*(input/read - 1).
-func (c *cachePlan) apply(a *Archive, stats *Projection) {
-	// A completion receipt is normally followed by a final assistant reply.
-	// Wait for actual continuation, even when there are only L2 candidates.
-	if c.waiting {
-		return
-	}
-	end := c.cachedEnd
-	for _, o := range c.closed {
-		if item, ok := a.StoreHistory(o.id, o.tool, o.text); ok && stats.shorten(o, receipt(o, item, false), false) {
-			end = min(end, o.offset)
-		}
-	}
-	c.closed = nil
-	if len(c.pending) == 0 {
-		return
-	}
-	// Explicit payback budget, not a forecast of how many turns remain.
-	// Near the session handoff thresholds give window space more weight.
+func (c *cachePlan) bestSuffix() int {
 	const futureReads = 16
 	horizon := futureReads
 	if c.pressure {
 		horizon *= 4
 	}
-	// The L3 cut already invalidates its suffix. Include mature previews
-	// there for free without letting them subsidize an earlier rewrite.
-	last := len(c.pending)
-	for last > 0 && c.pending[last-1].ready > c.seen {
-		last--
-	}
-	best := last
+	best := len(c.pending)
 	benefit := 0.0
 	saved := 0
-	for i := last - 1; i >= 0; i-- {
+	for i := len(c.pending) - 1; i >= 0; i-- {
 		cut := c.pending[i]
-		if cut.o.offset >= end {
-			best = i
+		if cut.ready > c.seen {
 			continue
 		}
 		saved += len(cut.o.text) - len(cut.short)
-		rebuild := max(0, end-cut.o.offset-saved)
+		rebuild := max(0, c.cachedEnd-cut.o.offset-saved)
 		gain := float64(horizon*saved) - float64(rebuild)*(c.ratio-1)
 		if gain > benefit {
 			best, benefit = i, gain
 		}
 	}
-	for _, cut := range c.pending[best:last] {
-		stats.shorten(cut.o, cut.short, true)
+	return best
+}
+
+func (c *cachePlan) apply(a *Archive, stats *Projection) {
+	// The completion receipt may be followed by a handoff to a new session.
+	if c.waiting || len(c.pending) == 0 {
+		return
 	}
-	c.pending = append(c.pending[:best], c.pending[last:]...)
+	for {
+		best := c.bestSuffix()
+		if best == len(c.pending) {
+			return
+		}
+		// A failed archive must not subsidize other rewrites. Reprice the
+		// remaining candidates before changing any messages.
+		if !c.archiveReads(a, best) {
+			continue
+		}
+		kept := c.pending[:best]
+		for _, cut := range c.pending[best:] {
+			if cut.ready > c.seen {
+				kept = append(kept, cut)
+				continue
+			}
+			stats.shorten(cut.o, cut.short, cut.ready != 0)
+		}
+		c.pending = kept
+		return
+	}
+}
+
+func (c *cachePlan) archiveReads(a *Archive, best int) bool {
+	for i := len(c.pending) - 1; i >= best; i-- {
+		cut := c.pending[i]
+		if cut.ready == 0 {
+			o := cut.o
+			if _, ok := a.StoreHistory(o.id, o.tool, o.text); !ok {
+				c.pending = slices.Delete(c.pending, i, i+1)
+				return false
+			}
+		}
+	}
+	return true
 }

@@ -209,6 +209,12 @@ func PreviewTool(tool string) bool {
 	return false
 }
 
+// Compute the exact receipt before spending an archive slot on a proposed cut.
+func historyItem(toolCallID, tool, text string) (string, Item) {
+	key := fmt.Sprintf("history-%x", sha256.Sum256([]byte(toolCallID)))
+	return key, Item{ID: observationID(key, tool, text), Tool: tool, Bytes: len(text), text: text}
+}
+
 // StoreHistory reuses the same reference across projections and restarts.
 // The caller checks success, task ownership and eligibility for omission.
 func (a *Archive) StoreHistory(toolCallID, tool, text string) (Item, bool) {
@@ -218,12 +224,11 @@ func (a *Archive) StoreHistory(toolCallID, tool, text string) (Item, bool) {
 	if !PreviewTool(tool) || tool == "bash" {
 		return Item{}, false
 	}
-	key := fmt.Sprintf("history-%x", sha256.Sum256([]byte(toolCallID)))
-	id := observationID(key, tool, text)
+	key, candidate := historyItem(toolCallID, tool, text)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, item := range a.items {
-		if item.ID == id {
+		if item.ID == candidate.ID {
 			return item, item.Tool == tool && item.text == text
 		}
 	}
@@ -232,11 +237,10 @@ func (a *Archive) StoreHistory(toolCallID, tool, text string) (Item, bool) {
 	if a.nextSlot >= maxItems*3/4 || a.bytes+len(text) > maxArchiveBytes*3/4 {
 		return Item{}, false
 	}
-	item := Item{ID: id, Tool: tool, Bytes: len(text), text: text}
-	if !a.addLocked(key, item) {
+	if !a.addLocked(key, candidate) {
 		return Item{}, false
 	}
-	return item, true
+	return candidate, true
 }
 
 type Query struct {

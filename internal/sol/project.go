@@ -159,8 +159,7 @@ func (a *Archive) Project(messages []any) Projection {
 				}
 			case "task_workflow":
 				if scope.closes(args, text) {
-					plan.waiting = true
-					plan.closed = append(plan.closed, scope.reads...)
+					plan.closeReads(scope.reads)
 					scope = readScope{}
 				} else if args["action"] == "block" {
 					scope = readScope{}
@@ -172,7 +171,7 @@ func (a *Archive) Project(messages []any) Projection {
 					if !ok {
 						continue // Do not re-archive a preview as if it were the original.
 					}
-					plan.pending = append(plan.pending, previewCut{o, receipt(o, item, true), plan.seen + previewSends})
+					plan.pending = append(plan.pending, cacheCut{o, receipt(o, item, true), plan.seen + previewSends})
 				} else if tool != "bash" && (scope.dispatch != "" || scope.architect) && len(text) >= HistoryThreshold {
 					scope.reads = append(scope.reads, o)
 				}

@@ -110,23 +110,76 @@ func TestPreviewRebuildCost(t *testing.T) {
 }
 
 func TestHandoffCombinesCutsWithoutExtendingTheInvalidatedPrefix(t *testing.T) {
-	var a Archive
-	preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
-	history := exchange("old", "read", preview, nil)
-	history = append(history, exchange("old-cost", "bash", strings.Repeat("x", 10000), nil)...)
-	history = append(history, message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]"})
-	history = append(history, exchange("evidence", "read", strings.Repeat("x", 3500), nil)...)
-	next, _, _, _ := a.Store("read", strings.Repeat("y", 9000), false)
-	history = append(history, exchange("recent", "read", next, nil)...)
-	history = append(history, exchange("cost", "bash", strings.Repeat("x", 10000), nil)...)
-	history = append(history, exchange("done", "task_workflow", "工作流全部任务已完成！", message{"action": "complete", "taskId": "T1", "completionSummary": "已验证"})...)
-	history = append(history, message{"role": "assistant", "stopReason": "stop"})
-	if got := projectCopy(&a, history); got != (Projection{}) {
-		t.Fatalf("changed final reply before continuation: %+v", got)
+	for _, tc := range []struct {
+		name   string
+		suffix int
+		full   bool
+		want   int
+	}{
+		{"joint savings pay for one rebuild", 2900, false, 1},
+		{"long suffix preserves both results", 10000, false, 0},
+		{"unavailable archive cannot subsidize L2", 2900, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a Archive
+			preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+			history := exchange("old", "read", preview, nil)
+			history = append(history, exchange("old-cost", "bash", strings.Repeat("x", 10000), nil)...)
+			history = append(history, message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]"})
+			history = append(history, exchange("evidence", "read", strings.Repeat("x", 3500), nil)...)
+			next, _, _, _ := a.Store("read", strings.Repeat("y", 9000), false)
+			history = append(history, exchange("recent", "read", next, nil)...)
+			history = append(history, exchange("cost", "bash", strings.Repeat("x", tc.suffix), nil)...)
+			history = append(history, exchange("done", "task_workflow", "工作流全部任务已完成！", message{"action": "complete", "taskId": "T1", "completionSummary": "已验证"})...)
+			history = append(history, message{"role": "assistant", "stopReason": "stop"})
+			if got := projectCopy(&a, history); got != (Projection{}) {
+				t.Fatalf("changed final reply before continuation: %+v", got)
+			}
+			history = append(history, message{"role": "user", "content": "再检查一次"})
+			if tc.full {
+				a.nextSlot = maxItems * 3 / 4
+			}
+			if got := a.Project(history); got.Previews != tc.want || got.Reads != tc.want || singleText(history[1].(message)) != preview || len(a.items) != 2+tc.want {
+				t.Fatalf("unexpected handoff projection: %+v, archived %d", got, len(a.items))
+			}
+		})
 	}
-	history = append(history, message{"role": "user", "content": "再检查一次"})
-	if got := a.Project(history); got.Previews != 1 || got.Reads != 1 || singleText(history[1].(message)) != preview {
-		t.Fatalf("expected only the overlapping L2 preview and completed read: %+v", got)
+}
+
+func TestCompletedReadsRebuildCost(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		used      int
+		readPrice float64
+		want      int
+	}{
+		{"protect long prefix", 7499, .4, 1},
+		{"window pressure", 7500, .4, 2},
+		{"expensive cache reads", 1000, 4, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a Archive
+			a.RememberModel("p", "m", 10000, 8, tc.readPrice)
+			history := []any{message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]"}}
+			text := strings.Repeat("x", 4000)
+			history = append(history, exchange("early", "read", text, nil)...)
+			history = append(history, exchange("gap", "bash", strings.Repeat("x", 6000), nil)...)
+			history = append(history, exchange("late", "read", text, nil)...)
+			history = append(history, exchange("done", "task_workflow", "当前任务已完成。", message{"action": "complete", "taskId": "T1", "completionSummary": "验证"})...)
+			history = append(history, message{"role": "assistant", "stopReason": "stop", "provider": "p", "model": "m", "usage": message{"totalTokens": tc.used}})
+			if got := projectCopy(&a, history); got.Reads != 0 || len(a.items) != 0 {
+				t.Fatal("archived before continuation")
+			}
+			history = append(history, message{"role": "user", "content": "继续"})
+			first := projectCopy(&a, history)
+			if first.Reads != tc.want || len(a.items) != tc.want || first.SavedBytes != first.ReadSavedBytes {
+				t.Fatalf("wrong handoff projection: %+v, archive slots %d", first, len(a.items))
+			}
+			if got := a.Project(history); got != first || len(a.items) != tc.want ||
+				(singleText(history[2].(message)) == text) != (tc.want == 1) || singleText(history[6].(message)) == text {
+				t.Fatalf("replay should prefer the late read: %+v", got)
+			}
+		})
 	}
 }
 
