@@ -1,3 +1,67 @@
+diff --git a/coding/cli/rpc_mode_runtime.go b/coding/cli/rpc_mode_runtime.go
+index 1ce0658..3403f6a 100644
+--- a/coding/cli/rpc_mode_runtime.go
++++ b/coding/cli/rpc_mode_runtime.go
+@@ -254,6 +254,7 @@ func (h *rpcHost) bind(ctx context.Context, session *coding.Session, event exten
+ 	h.mu.Unlock()
+ 
+ 	session.SetRetryContinuationScheduler(h.responses.Microtask)
++	session.SetSettledHandoffGate(h.settle.holdHandoff)
+ 	// The forwarder subscribes before session_start and writes from the first event on: rpc-mode.ts rebindSession subscribes before `await session.bindExtensions()` (Pi beffcde92dea), so an event a session_start listener emits, such as an appended entry or a message it sends, is written.
+ 	h.forward(session)
+ 	// The runner is filled; the dispose may run beside the session_start handlers, as Pi's shutdown() does (a handler that never returns must not hold it).
+diff --git a/coding/cli/rpc_settle_gate.go b/coding/cli/rpc_settle_gate.go
+index d5dad17..a7630d7 100644
+--- a/coding/cli/rpc_settle_gate.go
++++ b/coding/cli/rpc_settle_gate.go
+@@ -21,7 +21,8 @@ type rpcSettleGate struct {
+ 	compacting bool
+ 	retrying   bool
+ 	// reloads counts the reloads whose chain has not ended (holdReload).
+-	reloads int
++	reloads  int
++	handoffs int
+ 	// handlerWaits holds each extension host's count of settle-tail and reload handlers that wait on something real; a replacement host reports into a slot of its own.
+ 	handlerWaits []*int
+ 	waiters      []chan struct{}
+@@ -90,6 +91,11 @@ func (g *rpcSettleGate) handlerWaitsLocked() bool {
+ }
+ 
+ func (g *rpcSettleGate) openLocked() bool {
++	// The runtime may already expose the new ID while admission still
++	// points at the disposed runner. A handler wait cannot open that gap.
++	if g.handoffs != 0 {
++		return false
++	}
+ 	if g.handlerWaitsLocked() {
+ 		return true
+ 	}
+@@ -99,15 +105,23 @@ func (g *rpcSettleGate) openLocked() bool {
+ // holdReload holds stdin for a reload from its start and returns the function that ends the hold, once: the caller runs it when the command that awaited the reload has answered or awaits again.
+ // pig divergence (D630): the hold also lasts while a reloaded extension's factory awaits a timer or I/O, where Pi's loop turns inside the reload and reads stdin: a prompt written then runs after the reload on the reloaded extension, not on the runner the reload has invalidated, and stdin's end is read after the reload.
+ func (g *rpcSettleGate) holdReload() (release func()) {
++	return g.hold(&g.reloads)
++}
++
++func (g *rpcSettleGate) holdHandoff() func() {
++	return g.hold(&g.handoffs)
++}
++
++func (g *rpcSettleGate) hold(count *int) func() {
+ 	g.mu.Lock()
+-	g.reloads++
++	*count++
+ 	g.mu.Unlock()
+ 	var once sync.Once
+ 	return func() {
+ 		once.Do(func() {
+ 			g.mu.Lock()
+ 			defer g.mu.Unlock()
+-			g.reloads--
++			*count--
+ 			g.releaseLocked()
+ 		})
+ 	}
 diff --git a/coding/extension/events.go b/coding/extension/events.go
 index 7c679e2..e88b4a3 100644
 --- a/coding/extension/events.go
@@ -102,14 +166,19 @@ index e6b0eec..b77b658 100644
  func (s *Session) handleAgentEvent(ctx context.Context, event agent.AgentEvent) error {
  	s.agentEventHold.wait()
 diff --git a/coding/session_prompt.go b/coding/session_prompt.go
-index a1d94e2..8fb5af7 100644
+index a1d94e2..96e336b 100644
 --- a/coding/session_prompt.go
 +++ b/coding/session_prompt.go
-@@ -310,7 +310,21 @@ func (s *Session) SendExtensionUserMessageStaged(content any, options *extension
+@@ -310,7 +310,26 @@ func (s *Session) SendExtensionUserMessageStaged(content any, options *extension
  	if options != nil {
  		after = options.AfterRun
  	}
 -	if s.deferSettledAction(func() { s.reportRuntimeErrorAfter(after, "send_user_message", s.Prompt(ctx, text, &opts)) }) {
++	if opts.ExpandPromptTemplates != nil && *opts.ExpandPromptTemplates && strings.HasPrefix(text, "/devflow _handoff ") {
++		if s.deferSettledHandoff(ctx, text) {
++			return nil
++		}
++	}
 +	if s.deferSettledAction(func() {
 +		// A deferred command can replace its own session. Closing that
 +		// session cancels its background context and joins its runs, so
@@ -128,6 +197,74 @@ index a1d94e2..8fb5af7 100644
  		return nil
  	}
  	if stage == nil {
+@@ -357,6 +376,43 @@ func (s *Session) startExtensionUserMessage(ctx context.Context, text string, op
+ 	return nil
+ }
+ 
++// SetSettledHandoffGate lets RPC keep input queued until the deferred
++// session switch finishes binding the destination, including session_start.
++func (s *Session) SetSettledHandoffGate(hold func() func()) {
++	s.runState.mu.Lock()
++	defer s.runState.mu.Unlock()
++	s.runState.holdHandoff = hold
++}
++
++func (s *Session) deferSettledHandoff(ctx context.Context, text string) bool {
++	s.runState.mu.Lock()
++	defer s.runState.mu.Unlock()
++	if !s.runState.settling.Load() || s.runState.holdHandoff == nil || s.runState.cancelHandoff != nil {
++		return false
++	}
++	// Acquire before publishing agent_settled. The outgoing run cannot
++	// join a command that closes it. Transfer the hold to that command.
++	release := s.runState.holdHandoff()
++	s.runState.cancelHandoff = release
++	epoch := s.runState.deferredEpoch
++	s.runState.deferred = append(s.runState.deferred, func() {
++		s.runState.mu.Lock()
++		if epoch != s.runState.deferredEpoch {
++			s.runState.mu.Unlock()
++			return
++		}
++		s.runState.cancelHandoff = nil
++		s.runState.mu.Unlock()
++		go func() {
++			defer release()
++			if runner := s.currentRunner(); runner != nil {
++				runner.ExecuteCommand(context.WithoutCancel(ctx), "devflow", strings.TrimPrefix(text, "/devflow "))
++			}
++		}()
++	})
++	return true
++}
++
+ func (s *Session) deferSettledAction(action func()) bool {
+ 	s.runState.mu.Lock()
+ 	defer s.runState.mu.Unlock()
+diff --git a/coding/session_run_state.go b/coding/session_run_state.go
+index 5ef3f54..1274828 100644
+--- a/coding/session_run_state.go
++++ b/coding/session_run_state.go
+@@ -50,6 +50,8 @@ type sessionRunState struct {
+ 	runningDeferred int                // deferred-prompt batches in progress, nested ones included; protected by mu
+ 	deferredEpoch   uint64             // advances when an abort discards the deferred prompts; protected by mu
+ 	pendingCustom   []agent.AgentMessage
++	holdHandoff     func() func()
++	cancelHandoff   func() // release a queued handoff if abort discards it
+ 
+ 	// Runs an extension starts while the session is idle are owned here:
+ 	// Close cancels them and waits for them to return.
+@@ -134,6 +136,10 @@ func (s *Session) requestAbort(discardDeferred bool) {
+ 		// pig divergence (D142): an abort called while agent_settled settles discards the prompts already deferred, so it starts no new provider request (Pi #10705).
+ 		s.runState.deferred = nil
+ 		s.runState.deferredEpoch++
++		if s.runState.cancelHandoff != nil {
++			s.runState.cancelHandoff()
++			s.runState.cancelHandoff = nil
++		}
+ 	}
+ 	cancel := s.runState.cancel
+ 	isBeforeSettle := s.runState.isBeforeSettle
 diff --git a/internal/codingagent/interactive_extensions.go b/internal/codingagent/interactive_extensions.go
 index 66ac6c6..18bd5c9 100644
 --- a/internal/codingagent/interactive_extensions.go

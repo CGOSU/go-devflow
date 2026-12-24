@@ -14,4 +14,10 @@
 
 ## 已知问题
 
-暂无。
+### 2026-12-24　RPC 返回新会话 ID 时，输入处理器可能仍属于旧会话
+
+PiG 0.9.5 普通会话自动交接时，客户端收到 `agent_end` 后立即追问，有时仍在原会话执行。即使轮询到新会话 ID，追问也可能报 `This extension ctx is stale`。
+
+PiG 的 `applyRuntime` 先发布新会话，RPC 在 `session_start` 完成后才更新 `admission`。升级宿主时，检查[交接补丁](../packaging/pig-handoff.patch)是否仍在发布 `agent_settled` 前暂停接收下一批 RPC 输入，直到交接命令结束。取消尚未执行的命令也要解除暂停。
+
+用带补丁的宿主运行 [TestOrdinaryHandoffAtReplyBoundary](../integration/ordinary_handoff_test.go)。保留直接追问和查询一次状态后追问两种路径，避免用轮询或延时遮住时序问题。修复前直接追问连续 3 次失败，修复后融合版连续 30 轮通过。

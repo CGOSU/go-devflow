@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestOrdinaryTUIHandoff(t *testing.T) {
@@ -189,8 +188,17 @@ func TestOrdinaryHandoffAtReplyBoundary(t *testing.T) {
 	if !autoHandoffHost() {
 		t.Skip("requires a host supporting automatic session replacement")
 	}
-	for _, tokens := range []int{26000, 27000} {
-		t.Run(fmt.Sprint(tokens), func(t *testing.T) {
+	for _, scenario := range []struct {
+		name       string
+		tokens     int
+		checkStats bool
+	}{
+		{"26000", 26000, false},
+		{"27000", 27000, true},
+		{"27000-immediate", 27000, false},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			tokens := scenario.tokens
 			dir := t.TempDir()
 			setAgentSettings(t, dir, `{"compaction":{"enabled":false}}`)
 			wantNew := tokens == 27000 // 82.4% of the local model's window.
@@ -213,7 +221,7 @@ func TestOrdinaryHandoffAtReplyBoundary(t *testing.T) {
 					return sseReply{Text: "确认发布到哪个环境？", PromptTokens: tokens}
 				case 4:
 					text := fmt.Sprint(req.Messages)
-					if !strings.Contains(text, "USER_REPLY") || strings.Contains(text, "【继续执行】") {
+					if strings.Count(text, "USER_REPLY") != 1 || strings.Contains(text, "【继续执行】") {
 						t.Error("text-only stop must wait for the user")
 					}
 					if !strings.Contains(text, "RELEASE_TARGET") || !strings.Contains(text, "确认发布到哪个环境") ||
@@ -228,24 +236,17 @@ func TestOrdinaryHandoffAtReplyBoundary(t *testing.T) {
 			h := startHost(t, dir, srv.URL, hostOptions{persistSession: true})
 			before := h.sessionStats()
 			h.promptAndWaitRuns("check", "核实 RELEASE_TARGET", 1)
-			after := h.sessionStats()
-			if wantNew {
-				// agent_end precedes the deferred command. A silent handoff
-				// produces no second agent_end to use as a synchronization point.
-				deadline := time.Now().Add(3 * time.Second)
-				for after.SessionID == before.SessionID && time.Now().Before(deadline) {
-					time.Sleep(10 * time.Millisecond)
-					after = h.sessionStats()
-				}
-				if before.SessionID == after.SessionID {
-					t.Fatal("expected a fresh session waiting for user input")
-				}
-			} else if before.SessionID != after.SessionID {
-				t.Fatal("unexpected handoff below 80%")
+			// No polling or artificial delay. Both the first stats query and
+			// an immediate follow-up must observe the fully bound session.
+			if scenario.checkStats && h.sessionStats().SessionID == before.SessionID {
+				t.Fatal("RPC admitted input before the handoff finished")
 			}
 			h.promptAndWaitRuns("reply", "USER_REPLY 测试环境", 1)
+			after := h.sessionStats()
 			if wantNew {
-				checkOrdinarySession(t, before, h.sessionStats(), false)
+				checkOrdinarySession(t, before, after, false)
+			} else if before.SessionID != after.SessionID {
+				t.Fatal("unexpected handoff below 80%")
 			}
 		})
 	}
