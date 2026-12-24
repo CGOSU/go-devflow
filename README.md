@@ -6,24 +6,24 @@ DevFlow 是 PiG 的 Go 扩展，支持角色切换、扁平任务队列、工作
 
 ## 快速开始
 
-### 新电脑直接安装 `pig`（推荐）
+### 新电脑从 GitHub 源码安装
 
-选择匹配系统和 CPU 的 DevFlow 发行包。包内的 `pig` 已内置 DevFlow，另附 Go 版用量统计命令 `pi-usage`。无需安装 Go、Node.js、DuckDB、mise 或单独的 PiG，也无需复制源码和 `packages` 配置。
-
-以 Apple Silicon Mac 为例，在下载目录执行：
+准备 Git 和 Go 1.27 或更高版本。无需预装 PiG、mise 或下载发行包。若已通过 [pi-skill-config](https://github.com/CGOSU/pi-skill-config) 执行「配置本机」，可直接运行 `pig`，跳过安装步骤。
 
 ```sh
-tar -xzf devflow-darwin-arm64.tar.gz
-sh devflow-darwin-arm64/install.sh
+git clone https://github.com/CGOSU/go-devflow.git devflow
+cd devflow
+sh packaging/build.sh --install
 export PATH="$HOME/.local/bin:$PATH"
 pig
 ```
 
-已经解压的用户可直接在解压目录运行 `sh install.sh`。首次启动时在 PiG 中输入 `/login` 登录，再输入 `/devflow status` 验证。输入 `/devflow` 可打开面板。
+首次启动后输入 `/login` 登录，再输入 `/devflow status` 检查。输入 `/devflow` 打开面板。在终端用 `pi-usage today` 查看当天用量。
 
-- 默认安装到 `~/.local/bin/pig` 和 `~/.local/bin/pi-usage`。若终端找不到命令或仍启动旧版，执行 `export PATH="$HOME/.local/bin:$PATH"`，并将这行加入 shell 启动文件。用 `type -a pig pi-usage` 核对顺序。
-- 若要更换安装目录，可在解压目录执行 `PIG_INSTALL_DIR="$HOME/bin" sh install.sh`。安装器不修改 shell 配置。
-- 更新融合版时，解压新版后执行 `sh install.sh --replace`，旧的普通文件会备份在同一目录。符号链接请用原包管理器处理。不要用上游 `pig update` 更新融合包。
+安装脚本按 [go.mod](go.mod) 获取 PiG 源码，临时编译构建工具，在本机编译并验证内置 DevFlow 的 `pig` 和 `pi-usage`。安装完成后可在任意目录运行，无需登记源码扩展。
+
+- 默认写入 `~/.local/bin`。可用 `PIG_INSTALL_DIR="$HOME/bin" sh packaging/build.sh --install` 指定其他目录。脚本不会修改 shell 配置。请把对应的 PATH 设置加入 shell 启动文件，用 `type -a pig pi-usage` 核对顺序。
+- 安装时保留已有的不同版本或符号链接。需要升级融合版时，按下节操作，避免使用上游 `pig update`。
 - 如果此前装过源码扩展，可先在原仓库用旧宿主执行 `pig remove .`，避免启动时继续查找旧源码路径。
 
 ### 在源码仓库中同步 PiG 官方升级
@@ -63,7 +63,7 @@ pig
 
 ### 构建独立融合发行包
 
-融合构建使用与 `go.mod` 中 PiG 主模块版本一致的宿主。构建和默认开发入口均需要 Git，在临时目录对 PiG 源码副本应用[交接补丁](packaging/pig-handoff.patch)，不会修改 Go 模块缓存中的源码。升级 PiG 时需复核工具结果落盘到压缩之间的事件顺序、终端界面派发扩展命令，以及 RPC 关闭旧会话后初始化新会话的流程。
+融合构建默认从 `go.mod` 指定的 PiG 源码临时编译宿主。执行 `mise run build` 时可通过 `PIG_BIN` 指定同版本的已有宿主。构建和默认开发入口均需要 Git，在临时目录对 PiG 源码副本应用[交接补丁](packaging/pig-handoff.patch)，不会修改 Go 模块缓存中的源码。升级 PiG 时需复核工具结果落盘到压缩之间的事件顺序、终端界面派发扩展命令，以及 RPC 关闭旧会话后初始化新会话的流程。
 
 构建后可本地运行 `dist/devflow` 和 `dist/pi-usage`，分发时使用 `dist/devflow-<系统>-<架构>.tar.gz` 和对应的 `.sha256`。构建会在临时目录解压并验证安装流程。
 

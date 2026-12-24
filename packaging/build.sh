@@ -1,12 +1,19 @@
 #!/bin/sh
-# Run the source extension or build an isolated Piglet, without installing it.
+# Build in a private directory. Only --install publishes commands to the user.
 set -eu
 cd "$(dirname "$0")/.."
+case "${1-}" in
+    --dev) ;;
+    --install) [ "$#" -eq 1 ] || exit 2 ;;
+    '') [ "$#" -eq 0 ] || exit 2 ;;
+    *) echo '用法 sh packaging/build.sh [--dev [参数...] | --install]' >&2; exit 2 ;;
+esac
 if [ "${1:-}" = --dev ] && [ -n "${PIG_BIN:-}" ]; then
     shift
     exec "$PIG_BIN" -e "$PWD" "$@"
 fi
-pig_bin=${PIG_BIN:-pig}
+export GOWORK=off
+pig_bin=${PIG_BIN:-}
 pig_module=github.com/Pi-in-Go/PiG
 required=$(go list -mod=readonly -m -f '{{.Version}}' "$pig_module")
 stage=$(mktemp -d)
@@ -40,10 +47,14 @@ if ! pig_tree_git apply --whitespace=error - < "packaging/pig-handoff.patch"; th
     exit 1
 fi
 
+if [ -z "$pig_bin" ] || [ "${1:-}" = --install ]; then
+    # Use the exact source selected by go.mod, even if PATH contains another pig.
+    pig_bin="$stage/pig-bootstrap"
+    go build -C "$pig_tree" -mod=readonly -buildvcs=false -trimpath -o "$pig_bin" ./cmd/pig
+fi
 if [ "${1:-}" = --dev ]; then
     shift
-    GOWORK=off go build -C "$pig_tree" -mod=readonly -buildvcs=false -trimpath -o "$stage/pig-dev" ./cmd/pig
-    "$stage/pig-dev" -e "$PWD" "$@"
+    "$pig_bin" -e "$PWD" "$@"
     exit
 fi
 
@@ -52,7 +63,7 @@ printf '%s\n' "$host" | grep -Fxq "pig: ${required#v}" || {
     echo "融合构建需要与 go.mod 一致的 PiG ${required}，请检查 PIG_BIN。" >&2
     exit 1
 }
-mkdir -p "$stage/devflow" dist
+mkdir -p "$stage/devflow"
 cp packaging/piglet.yaml "$stage/"
 cp go.mod go.sum "$stage/devflow/"
 for file in *.go; do
@@ -81,13 +92,24 @@ mkdir -p "$bundle"
 GOWORK=off go -C packaging/usage build -mod=readonly -trimpath -buildvcs=false \
     -ldflags "-X main.version=$required" -o "$bundle/pi-usage" .
 "$bundle/pi-usage" --version
+mv "$stage/devflow-bin" "$bundle/pig"
+cp packaging/install-pig.sh "$bundle/install.sh"
+if [ "${1:-}" = --install ]; then
+    commands=$(printf '%s\n' '{"type":"get_commands","id":"check"}' |
+        "$bundle/pig" --offline --mode rpc --no-session --no-mcp --no-skills --no-context-files --no-approve)
+    printf '%s\n' "$commands" | grep -Fq '"builtin:devflow"' || {
+        echo '未验证内置 DevFlow，已停止安装。' >&2
+        exit 1
+    }
+    sh "$bundle/install.sh"
+    exit
+fi
+mkdir -p dist
 # Keep PiG notices separate from pig on case-insensitive filesystems.
 notices="$bundle/PiG-notices"
 mkdir -p "$notices/LICENSES"
 cp "$pig_src/LICENSES/"*.txt "$notices/LICENSES/"
 cp "$pig_src/LICENSE" "$pig_src/NOTICE" "$pig_src/THIRD_PARTY_NOTICES.md" "$notices/"
-mv "$stage/devflow-bin" "$bundle/pig"
-cp packaging/install-pig.sh "$bundle/install.sh"
 chmod 755 "$bundle/install.sh"
 cp README.md "$bundle/"
 archive="$name.tar.gz"
