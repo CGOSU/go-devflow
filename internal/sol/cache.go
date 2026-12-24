@@ -14,9 +14,24 @@ type modelKey struct{ provider, id string }
 type cachePolicy struct {
 	window int
 	ratio  float64 // price of normal input divided by price of a cache read
+	write  float64 // price of a cache write divided by price of a cache read
 }
 
-func (a *Archive) RememberModel(provider, id string, window int, input, read float64) {
+// Only Anthropic-style usage reports cacheWrite1h; other providers do not
+// expose a retention we can rely on, so their prefixes never count as expired.
+const (
+	shortCacheTTL = 5 * 60 * 1000
+	longCacheTTL  = 60 * 60 * 1000
+	ttlMargin     = 30 * 1000
+)
+
+type cacheBudget struct {
+	rebuild  float64 // extra cost of rebuilding one cached byte, in cache-read units
+	pressure bool
+	ttl      float64 // milliseconds; zero when unknown
+}
+
+func (a *Archive) RememberModel(provider, id string, window int, input, read, write float64) {
 	if id == "" {
 		return
 	}
@@ -32,6 +47,9 @@ func (a *Archive) RememberModel(provider, id string, window int, input, read flo
 	p := cachePolicy{window: window}
 	if input > 0 && read > 0 {
 		p.ratio = input / read
+	}
+	if write > 0 && read > 0 {
+		p.write = write / read
 	}
 	a.models[key] = p
 }
@@ -57,20 +75,45 @@ func numeric(v any) float64 {
 	return 0
 }
 
-func (p cachePolicy) budget(reply map[string]any) (ratio float64, pressure bool) {
+func finite(x float64) bool {
+	return x > 0 && !math.IsNaN(x) && !math.IsInf(x, 0)
+}
+
+func (p cachePolicy) budget(reply map[string]any) cacheBudget {
 	u, _ := reply["usage"].(map[string]any)
-	in, read := numeric(u["input"]), numeric(u["cacheRead"])
+	in, read, written := numeric(u["input"]), numeric(u["cacheRead"]), numeric(u["cacheWrite"])
 	cost, _ := u["cost"].(map[string]any)
-	ratio = p.ratio
+	ratio, write := p.ratio, p.write
 	// Use the rates actually recorded for this request when available.
-	if ic, rc := numeric(cost["input"]), numeric(cost["cacheRead"]); in > 0 && read > 0 && ic > 0 && rc > 0 {
-		ratio = (ic / in) / (rc / read)
+	if rc := numeric(cost["cacheRead"]); read > 0 && rc > 0 {
+		readRate := rc / read
+		if ic := numeric(cost["input"]); in > 0 && ic > 0 {
+			ratio = (ic / in) / readRate
+		}
+		if wc := numeric(cost["cacheWrite"]); written > 0 && wc > 0 {
+			write = (wc / written) / readRate
+		}
 	}
-	if ratio <= 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+	if !finite(ratio) {
 		ratio = 20 // conservative default when pricing metadata is absent
 	}
-	used := max(numeric(u["totalTokens"]), in+read+numeric(u["cacheWrite"])+numeric(u["output"]))
-	return max(1, ratio), p.window > 0 && used >= 0.75*float64(p.window)
+	// Providers that bill cache writes rebuild the prefix at the write rate.
+	// Without reported writes, fall back to the plain input rate.
+	unit := max(1, ratio)
+	if written > 0 && finite(write) {
+		unit = max(unit, write)
+	}
+	b := cacheBudget{rebuild: unit - 1}
+	used := max(numeric(u["totalTokens"]), in+read+written+numeric(u["output"]))
+	b.pressure = p.window > 0 && used >= 0.75*float64(p.window)
+	if long, ok := u["cacheWrite1h"]; ok {
+		// A request that wrote nothing does not reveal its retention.
+		b.ttl = shortCacheTTL
+		if numeric(long) > 0 || written == 0 {
+			b.ttl = longCacheTTL
+		}
+	}
+	return b
 }
 
 // Estimate payload offsets in the same units as the savings. Include tool
@@ -112,9 +155,29 @@ type cacheCut struct {
 type cachePlan struct {
 	pending                 []cacheCut
 	seen, offset, cachedEnd int
-	ratio                   float64
-	pressure                bool
+	budget                  cacheBudget
 	waiting                 bool
+	// Message timestamps (ms). touched is the latest assistant reply, last
+	// the latest message of any kind. Both come from history, so a replay
+	// reaches the same decision as the original request.
+	touched, last float64
+}
+
+// The idle gap runs from the previous reply's stream start to the newest
+// local message, which underestimates the provider-side idle time.
+func (c *cachePlan) expired() bool {
+	return c.budget.ttl > 0 && c.touched > 0 && c.last-c.touched > c.budget.ttl+ttlMargin
+}
+
+func (c *cachePlan) observe(m map[string]any) {
+	ts := numeric(m["timestamp"])
+	if ts <= 0 {
+		return
+	}
+	c.last = max(c.last, ts)
+	if m["role"] == "assistant" {
+		c.touched = ts
+	}
 }
 
 // Completed reads become eligible together, interleaved with pending L2
@@ -136,12 +199,18 @@ func (c *cachePlan) closeReads(reads []observation) {
 // Only bytes already sent in the previous prompt need rebuilding. Its
 // assistant response and the newly produced tool results are still uncached.
 // Scan candidate suffixes newest first. Saving S bytes for R future reads
-// pays for rebuilding B remaining bytes if R*S > B*(input/read - 1).
+// pays for rebuilding B remaining bytes if R*S > B*(rebuild/read - 1), where
+// rebuild is the cache-write price, or the input price without billed writes.
+// An expired prefix is rebuilt anyway, so every ready cut is free.
 func (c *cachePlan) bestSuffix() int {
 	const futureReads = 16
 	horizon := futureReads
-	if c.pressure {
+	if c.budget.pressure {
 		horizon *= 4
+	}
+	unit := c.budget.rebuild
+	if c.expired() {
+		unit = 0
 	}
 	best := len(c.pending)
 	benefit := 0.0
@@ -153,7 +222,7 @@ func (c *cachePlan) bestSuffix() int {
 		}
 		saved += len(cut.o.text) - len(cut.short)
 		rebuild := max(0, c.cachedEnd-cut.o.offset-saved)
-		gain := float64(horizon*saved) - float64(rebuild)*(c.ratio-1)
+		gain := float64(horizon*saved) - float64(rebuild)*unit
 		if gain > benefit {
 			best, benefit = i, gain
 		}

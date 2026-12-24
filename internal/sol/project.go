@@ -105,18 +105,24 @@ func (a *Archive) Project(messages []any) Projection {
 		m, _ := raw.(map[string]any)
 		pos := plan.offset
 		plan.offset += messageBytes(m)
+		if m["role"] != "assistant" {
+			plan.observe(m)
+		}
 		switch m["role"] {
 		case "assistant":
 			clear(calls)
 			if !validReply(m) {
+				// A failed attempt may still have refreshed the cache.
+				plan.observe(m)
 				continue
 			}
 			plan.apply(a, &stats)
+			plan.observe(m)
 			plan.seen++
 			plan.cachedEnd = pos
 			provider, _ := m["provider"].(string)
 			model, _ := m["model"].(string)
-			plan.ratio, plan.pressure = models[modelKey{provider, model}].budget(m)
+			plan.budget = models[modelKey{provider, model}].budget(m)
 			blocks, _ := m["content"].([]any)
 			for _, block := range blocks {
 				call, _ := block.(map[string]any)

@@ -89,7 +89,7 @@ func TestPreviewRebuildCost(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var a Archive
-			a.RememberModel("p", "test", 10000, 8, .4)
+			a.RememberModel("p", "test", 10000, 8, .4, 0)
 			preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
 			first := exchange("big", "read", preview, nil)
 			history := append(first, exchange("suffix", "bash", strings.Repeat("x", tc.suffix), nil)...)
@@ -101,7 +101,7 @@ func TestPreviewRebuildCost(t *testing.T) {
 			if got := projectCopy(&a, history); got.Previews != tc.want {
 				t.Fatalf("got %+v, want %d previews", got, tc.want)
 			}
-			a.RememberModel("p", "other", 100, 1, 1)
+			a.RememberModel("p", "other", 100, 1, 1, 0)
 			if tc.want == 1 && projectCopy(&a, append(history, message{"role": "assistant", "stopReason": "stop", "model": "other"})).Previews != 1 {
 				t.Fatal("extending history undid a cut")
 			}
@@ -159,7 +159,7 @@ func TestCompletedReadsRebuildCost(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var a Archive
-			a.RememberModel("p", "m", 10000, 8, tc.readPrice)
+			a.RememberModel("p", "m", 10000, 8, tc.readPrice, 0)
 			history := []any{message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]"}}
 			text := strings.Repeat("x", 4000)
 			history = append(history, exchange("early", "read", text, nil)...)
