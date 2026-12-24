@@ -34,11 +34,12 @@ chmod -R u+w "$pig_tree"
 if [ -f "$pig_tree/go.work" ]; then
     mv "$pig_tree/go.work" "$stage/go.work.disabled"
 fi
+# The temporary repository is removed on exit. Background repacks can race cleanup.
 pig_tree_git() {
     env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
         GIT_AUTHOR_DATE='2000-01-01T00:00:00Z' GIT_COMMITTER_DATE='2000-01-01T00:00:00Z' \
         git -C "$pig_tree" -c user.name=DevFlow -c user.email=build@devflow.invalid \
-            -c core.hooksPath=/dev/null "$@"
+            -c core.hooksPath=/dev/null -c maintenance.auto=false -c gc.auto=0 "$@"
 }
 pig_tree_git init -q --template=
 # Require matching context even when reusing a patch for a new PiG release.
