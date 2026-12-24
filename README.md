@@ -167,7 +167,7 @@ PiG 完成本轮及其压缩、重试后，DevFlow 检查未结束的工作流�
 | 输入 `重规划：<新方向>` | 记录工作流重规划方向（有活动任务时在任务完成后交架构师重排，空闲时立即切架构师重排） |
 | 输入 `任务纠偏：<指令>` | 对当前执行中任务注入纠偏指令，不改变既定目标与验收 |
 | `/devflow init` | 可选：生成版本 2 的 `.devflow.json`（日常使用不强制要求） |
-| `/devflow project [configure]` / `skills [sync\|ack]` / `memory <词>` / `knowledge <词>` | 工程、mise 任务、本地技能清单与项目记忆/知识库查询 |
+| `/devflow project [configure]` / `skills [sync\|ack]` / `memory <词>` / `knowledge [词]` | 工程、mise 任务、本地技能清单、项目记忆查询与知识库索引或检索 |
 
 ## 安全门、动态精简与确定性护栏
 
@@ -216,16 +216,22 @@ L2、L3 只改请求副本，保留会话日志、工具调用配对、系统消
 
 ## `skill-config` 与知识库联动
 
-PiG 宿主配置位于 `~/.pig`（不会自动读取 `~/.pi`）：
+在受信任的项目中，DevFlow 会复用本机已有的 Pi 资源。启动和 `/reload` 时只检查本地文件，不下载包、不执行 Pi 插件，也不改动两边的配置。
 
-- **在 PiG 中启用 `skill-config` 技能**：
-  ```sh
-  pig install git:github.com/CGOSU/pi-skill-config
-  # 或直接安装本机已有副本：
-  pig install ~/.pi/agent/git/github.com/CGOSU/pi-skill-config
-  ```
-- **清单比对与同步检查**：DevFlow 的 `/devflow skills`、`sync`、`ack` 与面板「技能」页会自动读取用户级 `pi-skill-config` 清单（优先读取 `DEVFLOW_SKILL_CONFIG` 环境变量指定的绝对路径，否则回退读取 `~/.pi/agent` 中已安装的 `pi-skill-config`）。
-- **跨项目知识库**：设置 `DEVFLOW_KNOWLEDGE_DIR` 指向已核实的本地 `CGOSU/knowledge` 检出后，可使用 `/devflow knowledge <关键词>` 或面板「工程 → 知识库」只读检索。
+### 查看技能
+
+输入 `/devflow skills` 或打开面板「技能」页，查看本地入口、来源和清单差异。已加载的技能可以通过 PiG 的 `/skill:<名称>` 调用，例如 `/skill:golang-testing 检查回归用例`。DevFlow 根据当前请求、工作流任务、技术栈和角色推荐相关技能，正文按需读取。
+
+- 同名技能优先使用 PiG 已加载的版本。DevFlow 补充 PiG 和 Pi 的用户级 `skills/`、用户设置中的技能路径、`~/.agents/skills/` 以及用户已登记且与清单匹配的 GitHub 包配套技能。Go 版自带角色路由，跳过旧版 `pi-init-role-routing`。
+- 项目包仅复用清单匹配、固定提交与本地 HEAD 一致且明确列出的 `SKILL.md`。如需让融合版补充项目的 `.agents/skills/`，设置 `DEVFLOW_PROJECT_SKILLS=1`。用 `--no-skills` 或 `-ns` 关闭自动技能发现。设置 `DEVFLOW_SKILLS=off` 可单独关闭 DevFlow 的技能补充与推荐。
+- 清单和 `/devflow skills sync`、`ack` 使用用户级 `skill-config`。优先使用 `DEVFLOW_SKILL_CONFIG` 指定的绝对目录，否则依次检查 PiG 和 Pi 用户配置（默认 `~/.pig/agent`、`~/.pi/agent`）中已登记的包。已有可用登记时无需重复安装。新机器可用 `pig install git:github.com/CGOSU/pi-skill-config` 登记。
+
+### 查看公共知识库
+
+每个会话首轮会把已核实的 `CGOSU/knowledge` 本地检出位置和 `skills/<分类>/<条目>/SKILL.md` 路径加入模型上下文，最多列出 256 项。索引只列路径，正文按任务需要读取。知识库独立于技能开关，不会把整库注册成技能。
+
+- 输入 `/devflow knowledge` 刷新并查看本地索引。输入 `/devflow knowledge <关键词>` 或打开面板「工程 → 知识库」检索 Markdown 正文。
+- 默认依次检查 PiG 和 Pi 用户设置中已登记且允许索引的知识库包，包括本地绝对路径。仅有缓存目录不会启用索引。也可以设置 `DEVFLOW_KNOWLEDGE_DIR` 指向指定检出的绝对路径。两种方式都会核实 Git origin，显式路径无效时不会回退到其他副本。
 
 ## 构建与验证
 

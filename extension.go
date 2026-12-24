@@ -16,6 +16,7 @@ import (
 	"devflow/internal/guard"
 	"devflow/internal/handoff"
 	"devflow/internal/policy"
+	"devflow/internal/project"
 	"devflow/internal/roles"
 	"devflow/internal/sol"
 	"devflow/internal/trace"
@@ -25,7 +26,7 @@ import (
 
 const help = `DevFlow · /devflow [panel|status|init|fresh|stop|resume|retry|cancel]
 /devflow role <architect|developer-test|docs-commit>
-/devflow project [configure] | skills [sync|ack] | memory <关键词> | knowledge <关键词>`
+/devflow project [configure] | skills [sync|ack] | memory <关键词> | knowledge [关键词]`
 
 const (
 	entryWorkflow = "devflow.workflow.v2"
@@ -57,6 +58,8 @@ type controller struct {
 	draft               *roleDraft
 	log                 *trace.Log
 	skillPreview        string
+	skillCatalog        project.Catalog
+	knowledge           knowledgeCache
 	projectHash         string
 	lastAssistantStop   string
 	replanDispatched    bool
@@ -100,6 +103,7 @@ func (c *controller) registerTools(e *sdk.Extension) {
 func (c *controller) registerEvents(e *sdk.Extension) {
 	// 1) Unified lifecycle & session restoration
 	e.OnEvent("session_start", func(ctx sdk.Context, ev map[string]any) (any, error) {
+		c.resetKnowledge()
 		reason, _ := ev["reason"].(string)
 		if next := c.restoreSession(ctx, reason); next != nil && canSwitchSession(ctx) {
 			ctx.Notify("DevFlow · 已自动切换新会话，继续工作流。", "info")
@@ -160,6 +164,8 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 		c.refreshStatus(ctx)
 		return nil, nil
 	})
+
+	e.OnEvent(sdk.EventResourcesDiscover, c.discoverSkills)
 
 	// 2) Single unified input router
 	e.OnEvent("input", c.onInput)
@@ -410,6 +416,7 @@ func (c *controller) onBeforeAgentStart(ctx sdk.Context, ev map[string]any) (any
 	}
 	c.mu.Lock()
 	role := c.activeRole
+	catalog := c.skillCatalog
 	recovery := c.roleRecoveryPending
 	stopped := c.userStopRequested
 	wf := c.wf.Clone()
@@ -436,8 +443,18 @@ func (c *controller) onBeforeAgentStart(ctx sdk.Context, ev map[string]any) (any
 			parts = append(parts, "只执行已派发给当前角色的任务。工作流待派发时立即结束本轮，由 DevFlow 自动切换角色并派发。取消队列仅限用户操作。")
 		}
 	}
-	if brief := c.projectContextBrief(ctx, role); brief != "" {
-		parts = append(parts, brief)
+	if trusted, err := ctx.IsProjectTrusted(); err == nil && trusted {
+		task, _ := ev["prompt"].(string)
+		if current := wf.CurrentTask(); current != nil {
+			task += "\n" + current.Task
+		}
+		inv := project.Inventory{Project: project.Inspect(ctx.Cwd()), Catalog: catalog, Skills: promptSkills(opts)}
+		if brief := projectContextBrief(inv, role, task); brief != "" {
+			parts = append(parts, brief)
+		}
+		if index := c.knowledgeIndex(false); index != "" {
+			sections.Set("cgosu_knowledge_index", index)
+		}
 	}
 	parts = append(parts, "工具说明：switch_role 切角色；task_workflow 管理扁平任务队列；devflow_obs 回查被精简的大段输出；devflow_research 可在独立只读子会话做重型代码调查。"+c.handoffInstruction())
 	sections.Set("devflow", strings.Join(parts, "\n\n"))

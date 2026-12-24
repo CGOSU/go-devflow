@@ -67,72 +67,6 @@ func LoadCatalog(dir string) (Catalog, error) {
 	return c, nil
 }
 
-func piDir() string {
-	if path := os.Getenv("PI_CODING_AGENT_DIR"); filepath.IsAbs(path) {
-		return path
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".pi", "agent")
-}
-
-type registration struct {
-	Source string
-	Skills []string
-}
-type settings struct {
-	Packages []json.RawMessage
-	Skills   []string
-}
-
-func registrations(dir string) ([]registration, bool) {
-	if dir == "" {
-		return nil, false
-	}
-	var cfg settings
-	b, err := Read(dir, "settings.json", 512<<10)
-	if os.IsNotExist(err) {
-		return nil, true
-	}
-	if err != nil || json.Unmarshal(b, &cfg) != nil {
-		return nil, false
-	}
-	// A filter we cannot interpret is never a reason to re-enable a skill.
-	for _, path := range cfg.Skills {
-		if strings.HasPrefix(path, "!") || strings.HasPrefix(path, "-") {
-			return nil, false
-		}
-	}
-	var out []registration
-	for _, raw := range cfg.Packages {
-		var entry registration
-		if json.Unmarshal(raw, &entry.Source) != nil && json.Unmarshal(raw, &entry) != nil {
-			continue
-		}
-		out = append(out, entry)
-	}
-	return out, true
-}
-
-func GuideDir() string {
-	if dir, set := os.LookupEnv("DEVFLOW_SKILL_CONFIG"); set {
-		if filepath.IsAbs(dir) {
-			return dir
-		}
-		return ""
-	}
-	dir := piDir()
-	entries, _ := registrations(dir)
-	for _, e := range entries {
-		if strings.TrimSuffix(e.Source, ".git") == "git:github.com/CGOSU/pi-skill-config" && (e.Skills == nil || slices.Contains(e.Skills, "SKILL.md") || slices.Contains(e.Skills, "./SKILL.md")) {
-			return filepath.Join(dir, "git/github.com/CGOSU/pi-skill-config")
-		}
-	}
-	return ""
-}
-
 func LocalSkill(root, file, source string) (Skill, bool) {
 	b, err := Read(root, file, 256<<10)
 	if err != nil {
@@ -165,7 +99,7 @@ func LocalSkill(root, file, source string) (Skill, bool) {
 	return s, skillName.MatchString(s.Name)
 }
 
-var pinnedGit = regexp.MustCompile(`^git:(github\.com/[\w.-]+/[\w.-]+)@([0-9a-f]{40})$`)
+var commitID = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 func Discover(cwd string, host []Skill, enabled bool) Inventory {
 	inv := Inventory{Project: Inspect(cwd)}
@@ -173,95 +107,65 @@ func Discover(cwd string, host []Skill, enabled bool) Inventory {
 		inv.Problem = "已关闭技能"
 		return inv
 	}
-	seen := map[string]bool{}
+	seen := map[string]int{}
+	var configs []settings
 	add := func(s Skill) {
-		if seen[s.Name] || s.Name == "pi-init-role-routing" || s.Name == "skill-config" || !skillName.MatchString(s.Name) {
+		if s.Name == "pi-init-role-routing" || !skillName.MatchString(s.Name) || !skillEnabled(s.Path, configs) {
 			return
 		}
-		seen[s.Name] = true
+		if i, ok := seen[s.Name]; ok {
+			// Preserve the actual package label when PiG has registered our file.
+			if inv.Skills[i].Path == s.Path && inv.Skills[i].Source == "PiG" {
+				inv.Skills[i].Source = s.Source
+			}
+			return
+		}
+		seen[s.Name] = len(inv.Skills)
 		inv.Skills = append(inv.Skills, s)
 	}
 	for _, s := range host {
 		add(s)
 	}
-	if !filtersKnown(cwd) {
-		inv.Problem = "有无法确认的技能筛选，已跳过兼容入口"
-		return inv
+	users := userDirs()
+	for _, dir := range append(users, filepath.Join(cwd, ".pig"), filepath.Join(cwd, ".pi")) {
+		cfg, ok := readSettings(dir)
+		if !ok {
+			inv.Problem = "有无法确认的技能筛选，已跳过兼容入口"
+			return inv
+		}
+		configs = append(configs, cfg)
 	}
-	for _, s := range sharedProjectSkills(cwd) {
-		add(s)
-	}
-	guide := GuideDir()
-	if guide == "" {
-		inv.Problem = "未发现用户级 skill-config"
-	} else if s, ok := LocalSkill(guide, "SKILL.md", "用户"); !ok || s.Name != "skill-config" {
-		inv.Problem = "用户级 skill-config 不可用"
-	} else if c, err := LoadCatalog(guide); err != nil {
+
+	guide := findGuide(configs[:len(users)])
+	if guide.Name != "skill-config" || !skillEnabled(guide.Path, configs) {
+		inv.Problem = "未发现可用的用户级 skill-config"
+	} else if c, err := LoadCatalog(filepath.Dir(guide.Path)); err != nil {
 		inv.Problem = err.Error()
 	} else {
-		inv.Guide = s.Path
-		inv.GuideHash = s.Hash
+		inv.Guide = guide.Path
+		inv.GuideHash = guide.Hash
 		inv.Catalog = c
+		add(guide)
 	}
-	// Only bridge explicit pinned Pi package entries listed by the user's catalog.
-	projectEntries, ok := registrations(filepath.Join(cwd, ".pi"))
-	if !ok {
-		inv.Warnings = append(inv.Warnings, "Pi 项目筛选未能核实，跳过兼容入口")
+	if os.Getenv("DEVFLOW_PROJECT_SKILLS") == "1" {
+		directorySkills(subdir(cwd, filepath.Join(".agents", "skills")), "项目共享", add)
 	}
-	for _, e := range projectEntries {
-		parts := pinnedGit.FindStringSubmatch(e.Source)
-		if parts == nil {
-			continue
-		}
-		repo := strings.TrimSuffix(parts[1], ".git")
-		if filepath.Clean(repo) != repo || strings.HasSuffix(repo, "/") {
-			continue
-		}
-		if slices.ContainsFunc(e.Skills, func(pattern string) bool { return strings.HasPrefix(pattern, "!") || strings.HasPrefix(pattern, "-") }) {
-			continue
-		}
-		base := filepath.Join(".pi/git", repo)
-		head, err := Read(cwd, filepath.Join(base, ".git/HEAD"), 128)
-		if err != nil || strings.TrimSpace(string(head)) != parts[2] {
-			inv.Warnings = append(inv.Warnings, "Pi 包固定版本未匹配")
-			continue
-		}
-		for _, r := range inv.Catalog.Resources {
-			if r.Kind != "skill" || strings.TrimSuffix(r.Source, ".git") != "git:"+repo || !r.Matches(inv.Project) {
-				continue
-			}
-			for _, path := range e.Skills {
-				path = strings.TrimPrefix(path, "./")
-				if !filepath.IsLocal(path) || filepath.Clean(path) != path || filepath.Base(path) != "SKILL.md" {
-					continue
-				}
-				s, ok := LocalSkill(cwd, filepath.Join(base, path), "Pi 项目 · "+parts[2][:8])
-				if ok && r.Contains(s.Name) {
-					add(s)
-				}
-			}
-		}
+	for _, cfg := range configs[len(users):] {
+		inv.projectPackages(cfg, add)
 	}
-	if _, ok := registrations(piDir()); ok && piDir() != "" {
-		for _, res := range inv.Catalog.Resources {
-			if res.Kind != "skill" || !res.Matches(inv.Project) {
-				continue
-			}
-			for _, name := range res.Names {
-				if !skillName.MatchString(name) {
-					continue
-				}
-				if s, ok := LocalSkill(piDir(), filepath.Join("skills", name, "SKILL.md"), "Pi 用户"); ok && s.Name == name {
-					add(s)
-				}
-			}
-		}
+	for _, cfg := range configs[:len(users)] {
+		cfg.localSkills(add)
+		inv.userPackages(cfg, add)
 	}
+	sharedUserSkills(add)
 	slices.SortFunc(inv.Skills, func(a, b Skill) int { return strings.Compare(a.Name, b.Name) })
 	return inv
 }
 
 func (inv Inventory) Allowed(s Skill, role roles.Role) bool {
+	if !skillName.MatchString(s.Name) || s.Name == "pi-init-role-routing" {
+		return false
+	}
 	if role == roles.Docs && !containsAny(s.Name, "doc", "commit", "changelog") {
 		return false
 	}
@@ -344,45 +248,4 @@ func containsAny(s string, words ...string) bool {
 		}
 	}
 	return false
-}
-
-// A fused Piglet may omit project .agents discovery. This compatibility
-// path is opt-in, never executes a package and never overrides host filters.
-func filtersKnown(root string) bool {
-	pig := os.Getenv("PIG_CODING_AGENT_DIR")
-	if pig == "" {
-		home, _ := os.UserHomeDir()
-		pig = filepath.Join(home, ".pig", "agent")
-	}
-	for _, dir := range []string{pig, filepath.Join(root, ".pig"), filepath.Join(root, ".pi"), piDir()} {
-		if _, ok := registrations(dir); !ok {
-			return false
-		}
-	}
-	return true
-}
-func sharedProjectSkills(root string) []Skill {
-	if os.Getenv("DEVFLOW_PROJECT_SKILLS") != "1" {
-		return nil
-	}
-	for _, name := range []string{".agents", ".agents/skills"} {
-		if st, err := os.Lstat(filepath.Join(root, name)); err != nil || !st.IsDir() {
-			return nil
-		}
-	}
-	entries, _ := os.ReadDir(filepath.Join(root, ".agents/skills"))
-	var out []Skill
-	for _, e := range entries {
-		if !e.IsDir() || !skillName.MatchString(e.Name()) {
-			continue
-		}
-		s, ok := LocalSkill(root, filepath.Join(".agents/skills", e.Name(), "SKILL.md"), "项目共享")
-		if ok && s.Name == e.Name() {
-			out = append(out, s)
-		}
-		if len(out) >= 80 {
-			break
-		}
-	}
-	return out
 }

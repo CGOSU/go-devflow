@@ -4,57 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"devflow/internal/project"
 	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
-
-func validKnowledgeOrigin(url string) bool {
-	return slices.Contains([]string{
-		"git@github.com:CGOSU/knowledge.git",
-		"https://github.com/CGOSU/knowledge.git",
-		"https://github.com/CGOSU/knowledge",
-	}, url)
-}
-
-func knowledgeRoot() string {
-	root := os.Getenv("DEVFLOW_KNOWLEDGE_DIR")
-	if !filepath.IsAbs(root) {
-		return ""
-	}
-	data, err := project.Read(root, ".git/config", 128<<10)
-	if err != nil {
-		return ""
-	}
-	var urls []string
-	origin := false
-	for line := range strings.SplitSeq(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "[") {
-			origin = line == `[remote "origin"]`
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if origin && ok && strings.EqualFold(strings.TrimSpace(k), "url") {
-			urls = append(urls, strings.TrimSpace(v))
-		}
-	}
-	if len(urls) != 1 || !validKnowledgeOrigin(urls[0]) {
-		return ""
-	}
-	return root
-}
-
-func knowledgeStatus() string {
-	if knowledgeRoot() == "" {
-		return "未核实本地来源"
-	}
-	return "本地查询"
-}
 
 func memorySearch(cwd, scope, query string) (string, error) {
 	term := strings.ToLower(strings.TrimSpace(query))
@@ -69,7 +24,7 @@ func memorySearch(cwd, scope, query string) (string, error) {
 	case "knowledge":
 		root = knowledgeRoot()
 		if root == "" {
-			return "", errors.New("未核实知识库来源，请检查 DEVFLOW_KNOWLEDGE_DIR 和 origin")
+			return "", errKnowledgeUnavailable
 		}
 		count := 0
 		err := filepath.WalkDir(filepath.Join(root, "skills"), func(path string, d fs.DirEntry, err error) error {
@@ -77,7 +32,7 @@ func memorySearch(cwd, scope, query string) (string, error) {
 				return err
 			}
 			count++
-			if count > 2000 || len(files) >= 256 {
+			if count > knowledgeScanLimit || len(files) >= knowledgeEntryLimit {
 				return fs.SkipAll
 			}
 			if d.IsDir() && strings.HasPrefix(d.Name(), ".") {
@@ -111,7 +66,7 @@ func memorySearch(cwd, scope, query string) (string, error) {
 			text := []rune(cleanLine(line))
 			name := file
 			if scope == "knowledge" {
-				name = filepath.Join(root, file)
+				name = cleanLine(filepath.Join(root, file))
 			}
 			hits = append(hits, fmt.Sprintf("%s:%d  %s", name, i+1, string(text[:min(140, len(text))])))
 			if len(hits) == 6 {
@@ -129,6 +84,14 @@ func (c *controller) memoryCommand(ctx sdk.Context, scope, body string) error {
 	trusted, err := ctx.IsProjectTrusted()
 	if err != nil || !trusted {
 		return errors.New("请先在 PiG 信任当前项目")
+	}
+	if scope == "knowledge" && strings.TrimSpace(body) == "" {
+		index := c.knowledgeIndex(true)
+		if index == "" {
+			return errKnowledgeUnavailable
+		}
+		ctx.Notify(index, "info")
+		return nil
 	}
 	text, err := memorySearch(ctx.Cwd(), scope, body)
 	if err != nil {

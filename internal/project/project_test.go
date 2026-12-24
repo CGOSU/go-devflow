@@ -42,7 +42,8 @@ func TestMise(t *testing.T) {
 
 func TestSkillFiltering(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("HOME", root)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PIG_EXT_HOST_INFO", "")
 	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(root, "pi"))
 	t.Setenv("PIG_CODING_AGENT_DIR", filepath.Join(root, "pig"))
 	t.Setenv("DEVFLOW_PROJECT_SKILLS", "1")
@@ -53,7 +54,7 @@ func TestSkillFiltering(t *testing.T) {
 	put(t, root, ".agents/skills/postgres-local/SKILL.md", "---\nname: postgres-local\n---\n")
 	put(t, root, ".agents/skills/secret/SKILL.md", "---\nname: secret\ndisable-model-invocation: true\n---\n")
 	inv := Discover(root, nil, true)
-	if len(inv.Skills) != 1 || len(inv.Languages) != 0 || inv.Catalog.Resources[0].Matches(inv.Project) {
+	if len(inv.Skills) != 2 || inv.Skills[0].Name != "postgres-local" || inv.Skills[1].Name != "skill-config" || len(inv.Languages) != 0 || inv.Catalog.Resources[0].Matches(inv.Project) {
 		t.Fatal(inv)
 	}
 	if len(Discover(root, nil, false).Skills) != 0 {
@@ -65,8 +66,8 @@ func TestSkillFiltering(t *testing.T) {
 		t.Fatal(inv)
 	}
 	put(t, root, ".pig/settings.json", `{"skills":["!**/postgres-local/**"]}`)
-	if len(Discover(root, nil, true).Skills) != 0 {
-		t.Fatal("filter ignored")
+	if skills := Discover(root, nil, true).Skills; len(skills) != 1 || skills[0].Name != "skill-config" {
+		t.Fatal("filter should only remove postgres-local", skills)
 	}
 	put(t, root, "guide/references/catalog.json", `{"version":1,"resources":[]}`)
 	if _, err := LoadCatalog(filepath.Join(root, "guide")); err == nil {

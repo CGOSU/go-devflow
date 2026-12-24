@@ -131,6 +131,8 @@ func mustCacheDir(t *testing.T) string {
 type hostOptions struct {
 	persistSession bool
 	install        bool
+	enableSkills   bool
+	untrusted      bool
 }
 
 func setMockModel(t *testing.T, agent, url string) {
@@ -161,8 +163,16 @@ func startHost(t *testing.T, dir, url string, opts hostOptions) *pigHost {
 
 	args := []string{
 		"--offline", "--agent-dir", agent, "--mode", "rpc",
-		"--no-mcp", "--no-skills", "--no-context-files", "--approve",
+		"--no-mcp", "--no-context-files",
 		"--model", "devflowmock/local",
+	}
+	if opts.untrusted {
+		args = append(args, "--no-approve")
+	} else {
+		args = append(args, "--approve")
+	}
+	if !opts.enableSkills {
+		args = append(args, "--no-skills")
 	}
 	if !opts.persistSession {
 		args = append(args, "--no-session")
