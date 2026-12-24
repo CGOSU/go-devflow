@@ -58,6 +58,35 @@ func TestBestSuffixWritePremium(t *testing.T) {
 	if expired.bestSuffix() != 0 {
 		t.Fatal("an expired prefix is rebuilt anyway")
 	}
+	expiredAtCeiling := plan(19)
+	expiredAtCeiling.budget.window, expiredAtCeiling.budget.used = 200000, 180000
+	expiredAtCeiling.budget.ttl, expiredAtCeiling.touched, expiredAtCeiling.last = shortCacheTTL, 1, 1+shortCacheTTL+ttlMargin+1
+	if expiredAtCeiling.bestSuffix() != 0 {
+		t.Fatal("an expired prefix at handoff ceiling must still allow free rewrite")
+	}
+}
+
+func TestCacheHorizonCalibration(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		plan cachePlan
+		min  float64
+		max  float64
+	}{
+		{"short chat stays conservative", cachePlan{seen: 5, budget: cacheBudget{window: 272000, used: 30000}, firstUsed: 20000, firstSeen: 1}, 16, 16},
+		{"established session ramps up", cachePlan{seen: 45, budget: cacheBudget{window: 272000, used: 80000}, firstUsed: 20000, firstSeen: 1}, 45, 45},
+		{"caps at max horizon on huge windows", cachePlan{seen: 120, budget: cacheBudget{window: 1000000, used: 180000}, firstUsed: 20000, firstSeen: 1}, 64, 64},
+		{"headroom caps near 85% handoff", cachePlan{seen: 80, budget: cacheBudget{window: 272000, used: 215000}, firstUsed: 20000, firstSeen: 1}, 5, 8},
+		{"at or above 85% floors to 1 read", cachePlan{seen: 80, budget: cacheBudget{window: 272000, used: 235000}, firstUsed: 20000, firstSeen: 1}, 1, 1},
+		{"unknown window uses survival curve", cachePlan{seen: 40}, 40, 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.plan.horizon()
+			if got < tc.min || got > tc.max {
+				t.Fatalf("horizon = %.2f, want in [%.2f, %.2f]", got, tc.min, tc.max)
+			}
+		})
+	}
 }
 
 func TestExpiredPrefixAllowsFreeRewrite(t *testing.T) {

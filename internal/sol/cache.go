@@ -23,12 +23,23 @@ const (
 	shortCacheTTL = 5 * 60 * 1000
 	longCacheTTL  = 60 * 60 * 1000
 	ttlMargin     = 30 * 1000
+
+	// Calibrated against real Pi/PiG sessions (heavy-tailed lifetimes):
+	// start conservative at 16 future reads for short chats, ramp with
+	// observed turns up to 64 (Lindy survival), and cap by estimated turns
+	// remaining before the 85% handoff ceiling.
+	minFutureReads    = 16.0
+	maxFutureReads    = 64.0
+	handoffCeiling    = 0.85
+	priorTurnGrowth   = 1500.0
+	growthPriorWeight = 4.0
 )
 
 type cacheBudget struct {
-	rebuild  float64 // extra cost of rebuilding one cached byte, in cache-read units
-	pressure bool
-	ttl      float64 // milliseconds; zero when unknown
+	rebuild float64 // extra cost of rebuilding one cached byte, in cache-read units
+	used    float64 // latest observed prompt+output tokens (0 when absent)
+	window  int     // model context window (0 when unknown)
+	ttl     float64 // milliseconds; zero when unknown
 }
 
 func (a *Archive) RememberModel(provider, id string, window int, input, read, write float64) {
@@ -103,9 +114,11 @@ func (p cachePolicy) budget(reply map[string]any) cacheBudget {
 	if written > 0 && finite(write) {
 		unit = max(unit, write)
 	}
-	b := cacheBudget{rebuild: unit - 1}
-	used := max(numeric(u["totalTokens"]), in+read+written+numeric(u["output"]))
-	b.pressure = p.window > 0 && used >= 0.75*float64(p.window)
+	b := cacheBudget{
+		rebuild: unit - 1,
+		used:    max(numeric(u["totalTokens"]), in+read+written+numeric(u["output"])),
+		window:  p.window,
+	}
 	if long, ok := u["cacheWrite1h"]; ok {
 		// A request that wrote nothing does not reveal its retention.
 		b.ttl = shortCacheTTL
@@ -156,11 +169,31 @@ type cachePlan struct {
 	pending                 []cacheCut
 	seen, offset, cachedEnd int
 	budget                  cacheBudget
+	firstUsed               float64
+	firstSeen               int
 	waiting                 bool
 	// Message timestamps (ms). touched is the latest assistant reply, last
 	// the latest message of any kind. Both come from history, so a replay
 	// reaches the same decision as the original request.
 	touched, last float64
+}
+
+func (c *cachePlan) horizon() float64 {
+	life := min(maxFutureReads, max(minFutureReads, float64(c.seen)))
+	if c.budget.window <= 0 || c.budget.used <= 0 {
+		return life
+	}
+	room := handoffCeiling*float64(c.budget.window) - c.budget.used
+	if room <= 0 {
+		return 1
+	}
+	// Smooth the net token growth per turn toward a prior so early replies
+	// with high initial system-prompt overhead or small test windows stay stable.
+	prior := min(priorTurnGrowth, 0.02*float64(c.budget.window))
+	dt := float64(max(0, c.seen-c.firstSeen))
+	delta := max(0.0, c.budget.used-c.firstUsed)
+	growth := max(prior/4, (delta+growthPriorWeight*prior)/(dt+growthPriorWeight))
+	return min(life, max(1.0, room/growth))
 }
 
 // The idle gap runs from the previous reply's stream start to the newest
@@ -203,11 +236,7 @@ func (c *cachePlan) closeReads(reads []observation) {
 // rebuild is the cache-write price, or the input price without billed writes.
 // An expired prefix is rebuilt anyway, so every ready cut is free.
 func (c *cachePlan) bestSuffix() int {
-	const futureReads = 16
-	horizon := futureReads
-	if c.budget.pressure {
-		horizon *= 4
-	}
+	horizon := c.horizon()
 	unit := c.budget.rebuild
 	if c.expired() {
 		unit = 0
@@ -222,7 +251,7 @@ func (c *cachePlan) bestSuffix() int {
 		}
 		saved += len(cut.o.text) - len(cut.short)
 		rebuild := max(0, c.cachedEnd-cut.o.offset-saved)
-		gain := float64(horizon*saved) - float64(rebuild)*unit
+		gain := horizon*float64(saved) - float64(rebuild)*unit
 		if gain > benefit {
 			best, benefit = i, gain
 		}

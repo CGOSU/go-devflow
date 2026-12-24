@@ -84,8 +84,8 @@ func TestPreviewRebuildCost(t *testing.T) {
 		{"large cached suffix", 5000, .05, 6000, 0},
 		{"last request cold can still be reused", 5000, 0, 0, 0},
 		{"expensive cache reads", 5000, .5, 6000, 1},
-		{"window pressure", 5000, .05, 7499, 1},
-		{"pressure still protects a long prefix", 60000, .05, 8000, 0},
+		{"near handoff protects cached suffix", 5000, .05, 7499, 0},
+		{"near handoff still protects a long prefix", 60000, .05, 8000, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var a Archive
@@ -149,18 +149,27 @@ func TestHandoffCombinesCutsWithoutExtendingTheInvalidatedPrefix(t *testing.T) {
 func TestCompletedReadsRebuildCost(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
+		warmup    int
+		window    int
 		used      int
 		readPrice float64
 		want      int
 	}{
-		{"protect long prefix", 7499, .4, 1},
-		{"window pressure", 7500, .4, 2},
-		{"expensive cache reads", 1000, 4, 2},
+		{"short session protects early read", 0, 100000, 20000, .4, 1},
+		{"established session with headroom cuts both", 40, 200000, 40000, .4, 2},
+		{"approaching handoff shrinks horizon to protect early read", 40, 100000, 75000, .4, 1},
+		{"imminent handoff protects all cached reads", 40, 100000, 82000, .4, 0},
+		{"expensive cache reads", 0, 10000, 1000, 4, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var a Archive
-			a.RememberModel("p", "m", 10000, 8, tc.readPrice, 0)
-			history := []any{message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]"}}
+			a.RememberModel("p", "m", tc.window, 8, tc.readPrice, 0)
+			var history []any
+			for i := 0; i < tc.warmup; i++ {
+				history = append(history, message{"role": "assistant", "stopReason": "stop", "provider": "p", "model": "m"})
+			}
+			taskAt := len(history)
+			history = append(history, message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]"})
 			text := strings.Repeat("x", 4000)
 			history = append(history, exchange("early", "read", text, nil)...)
 			history = append(history, exchange("gap", "bash", strings.Repeat("x", 6000), nil)...)
@@ -176,7 +185,8 @@ func TestCompletedReadsRebuildCost(t *testing.T) {
 				t.Fatalf("wrong handoff projection: %+v, archive slots %d", first, len(a.items))
 			}
 			if got := a.Project(history); got != first || len(a.items) != tc.want ||
-				(singleText(history[2].(message)) == text) != (tc.want == 1) || singleText(history[6].(message)) == text {
+				(singleText(history[taskAt+2].(message)) != text) != (tc.want == 2) ||
+				(singleText(history[taskAt+6].(message)) != text) != (tc.want >= 1) {
 				t.Fatalf("replay should prefer the late read: %+v", got)
 			}
 		})

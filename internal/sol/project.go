@@ -123,6 +123,10 @@ func (a *Archive) Project(messages []any) Projection {
 			provider, _ := m["provider"].(string)
 			model, _ := m["model"].(string)
 			plan.budget = models[modelKey{provider, model}].budget(m)
+			if plan.firstUsed == 0 && plan.budget.used > 0 {
+				plan.firstUsed = plan.budget.used
+				plan.firstSeen = plan.seen
+			}
 			blocks, _ := m["content"].([]any)
 			for _, block := range blocks {
 				call, _ := block.(map[string]any)
