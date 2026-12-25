@@ -229,6 +229,53 @@ func TestRebuildTracksOnlyIntactBoundaries(t *testing.T) {
 	}
 }
 
+func TestColdRequestKeepsSameModelBoundary(t *testing.T) {
+	key := modelKey{"p", "model"}
+	for _, tc := range []struct {
+		name         string
+		model        modelKey
+		prompt, want int
+	}{
+		{"same model", key, 2000, 3000},
+		{"other model", modelKey{"p", "other"}, 2000, 500},
+		{"other provider", modelKey{"other", "model"}, 2000, 500},
+		{"missing usage", key, 0, 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c cachePlan
+			c.recordPrompt(100, 0, key, cacheBudget{prompt: 1000, reportsCache: true})
+			c.recordPrompt(4100, 0, tc.model, cacheBudget{prompt: tc.prompt})
+			// Changing the last result in a parallel batch can invalidate
+			// the entire batch even if the last request missed the cache.
+			if base, _ := c.rebuildBytes(2600, 1000); base != tc.want {
+				t.Fatalf("rebuild = %d, want %d", base, tc.want)
+			}
+		})
+	}
+}
+
+func TestStandaloneHistoryPayback(t *testing.T) {
+	c := cachePlan{
+		seen: 64, cachedEnd: 3000,
+		budget:  cacheBudget{reportsCache: true, rebuild: 10},
+		pending: []cacheCut{{ready: 32, o: observation{text: strings.Repeat("x", 1000)}}},
+	}
+	// A single rewrite needs 20 reads to pay back. A long session alone
+	// should not justify it, but a second result can share the rebuild.
+	if best, _ := c.bestSuffix(); best != 1 {
+		t.Fatal("slow standalone L2 rewrite")
+	}
+	c.pending = append(c.pending, cacheCut{ready: 64, o: observation{offset: 1000, text: strings.Repeat("y", 1000)}})
+	if best, cost := c.bestSuffix(); best != 0 || cost != 1000 {
+		t.Fatalf("expected both results in one rewrite, got %d at %d bytes", best, cost)
+	}
+	c.pending = c.pending[:1]
+	c.pending[0].ready = 0
+	if best, _ := c.bestSuffix(); best != 0 {
+		t.Fatal("workflow handoff lost its longer horizon")
+	}
+}
+
 func TestPlanningPreviewPayback(t *testing.T) {
 	c := cachePlan{
 		scope: readScope{architect: true, started: 20}, seen: 32, cachedEnd: 2000,

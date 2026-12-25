@@ -57,8 +57,13 @@ func checkCachePrefix(t *testing.T, prev, next mockReq) {
 }
 
 func TestPreviewAgesAndRemainsRecallable(t *testing.T) {
+	t.Run("L1 preview", func(t *testing.T) { testReadHistory(t, 512, true) })
+	t.Run("ordinary full text", func(t *testing.T) { testReadHistory(t, 256, false) })
+}
+
+func testReadHistory(t *testing.T, lines int, previewed bool) {
 	dir := t.TempDir()
-	half := strings.Repeat("stable log line\n", 512)
+	half := strings.Repeat("stable log line\n", lines)
 	const marker = "OBS_MIDDLE_7321"
 	if err := os.WriteFile(filepath.Join(dir, "big.log"), []byte(half+marker+"\n"+half), 0600); err != nil {
 		t.Fatal(err)
@@ -82,8 +87,8 @@ func TestPreviewAgesAndRemainsRecallable(t *testing.T) {
 		case 2:
 			return tc("big", "read", `{"path":"big.log"}`)
 		case 3:
-			if !strings.Contains(read, "DevFlow 已精简") || strings.Contains(read, marker) {
-				t.Error("first request should contain the preview without the archived middle")
+			if strings.Contains(read, "DevFlow 已精简") != previewed || strings.Contains(read, marker) == previewed {
+				t.Errorf("unexpected initial read, want L1 preview = %t", previewed)
 			}
 			first = req
 			return tc("one", "bash", `{"command":"printf one"}`)
@@ -91,19 +96,19 @@ func TestPreviewAgesAndRemainsRecallable(t *testing.T) {
 			checkCachePrefix(t, first, req)
 			return tc("two", "bash", `{"command":"printf two"}`)
 		case 5:
-			preview := receipt(first, "big")
-			id := archivedID.FindString(preview)
-			t.Logf("read bytes: original %d, L1 %d, L2 %d", len(half)*2+len(marker)+1, len(preview), len(read))
+			initial := receipt(first, "big")
+			id := archivedID.FindString(read)
+			t.Logf("read bytes: original %d, initial %d, L2 %d", len(half)*2+len(marker)+1, len(initial), len(read))
 			if len(first.Messages) > 0 {
 				prefix := first
 				prefix.Messages = first.Messages[:len(first.Messages)-1] // Only the read body may change.
 				checkCachePrefix(t, prefix, req)
 			}
-			if id == "" || !strings.Contains(read, id) || !strings.Contains(read, "devflow_obs") || len(read) >= len(preview) {
-				t.Errorf("third send should replace %d-byte preview with recallable placeholder, got %d bytes", len(preview), len(read))
+			if id == "" || strings.Contains(initial, id) != previewed || !strings.Contains(read, "devflow_obs") || strings.Contains(read, marker) || len(read) >= len(initial) {
+				t.Errorf("third send should replace %d-byte read with recallable placeholder, got %d bytes", len(initial), len(read))
 			}
 			packed = req
-			savings = projectionCheck{l2Bytes: len(preview) - len(read)}
+			savings = projectionCheck{l2Bytes: len(initial) - len(read)}
 			return tc("three", "bash", `{"command":"printf three"}`)
 		case 6, 9:
 			return tc(fmt.Sprint("lookup", step), "devflow_obs", fmt.Sprintf(`{"action":"search","id":%q,"query":%q}`, archivedID.FindString(read), marker))
@@ -123,13 +128,13 @@ func TestPreviewAgesAndRemainsRecallable(t *testing.T) {
 	path := h.sessionStats().SessionFile
 	h.closeHost()
 	log, err := os.ReadFile(path)
-	preview, _ := json.Marshal(receipt(first, "big"))
-	if err != nil || !bytes.Contains(log, preview) {
-		t.Fatalf("projecting tool history should preserve the stored preview: %v", err)
+	initial, _ := json.Marshal(receipt(first, "big"))
+	if err != nil || !bytes.Contains(log, initial) {
+		t.Fatalf("projecting tool history should preserve the stored read: %v", err)
 	}
 	usage := savings.check(t, log, 3, true)
-	if len(usage) != 1 || usage[0].L1Saved <= 0 {
-		t.Fatalf("expected one L1 and three projected L2 sends: %v", usage)
+	if len(usage) != 1 || (usage[0].L1Saved > 0) != previewed {
+		t.Fatalf("expected L1 = %t and three projected L2 sends: %v", previewed, usage)
 	}
 	resumed := startHost(t, dir, srv.URL, opts)
 	resumed.runCommand(map[string]string{"id": "resume", "type": "switch_session", "sessionPath": path}, "")

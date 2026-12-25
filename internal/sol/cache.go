@@ -165,9 +165,10 @@ func messageBytes(m map[string]any) int {
 }
 
 type cacheCut struct {
-	o     observation
-	short string
-	ready int // zero for completed reads, otherwise the first eligible L2 reply count
+	o       observation
+	short   string
+	ready   int  // zero for workflow reads, otherwise the first eligible L2 reply count
+	archive bool // full text must be archived before replacing it
 }
 
 // An observed prompt ends immediately before its assistant reply. Tool calls
@@ -197,6 +198,11 @@ type cachePlan struct {
 }
 
 func (c *cachePlan) recordPrompt(pos, saved int, key modelKey, budget cacheBudget) {
+	// A full miss may itself have primed the next request. Keep protecting
+	// that prefix while we have prompt measurements for the same model.
+	if key == c.model && c.budget.reportsCache && budget.prompt > 0 {
+		budget.reportsCache = true
+	}
 	c.cachedEnd, c.budget = pos, budget
 	if c.firstUsed == 0 && budget.used > 0 {
 		c.firstUsed, c.firstSeen = budget.used, c.seen
@@ -290,8 +296,7 @@ func (c *cachePlan) closeReads(reads []observation) {
 		return
 	}
 	for _, o := range reads {
-		_, item := historyItem(o.id, o.tool, o.text)
-		c.pending = append(c.pending, cacheCut{o: o, short: receipt(o, item, false)})
+		c.pending = append(c.pending, historyCut(o, 0))
 	}
 	slices.SortFunc(c.pending, func(a, b cacheCut) int {
 		return cmp.Compare(a.o.offset, b.o.offset)
@@ -314,13 +319,14 @@ func (c *cachePlan) longWorkflowHandoff(horizon float64) bool {
 func (c *cachePlan) bestSuffix() (int, int) {
 	horizon := c.horizon()
 	longHandoff := c.longWorkflowHandoff(horizon)
-	// While planning, a handoff may soon rebuild the same range for L3.
-	// Only do a separate L2 rewrite if it can pay back before then. Release
-	// this limit after one short chat even if planning never completes.
+	// Another L2 batch may soon touch the same prefix. Require a standalone
+	// rewrite to pay back within one short chat, or before a likely handoff.
 	previewHorizon := horizon
-	left := minFutureReads - float64(c.seen-c.scope.started)
-	if c.scope.architect && c.budget.reportsCache && left > 0 {
-		previewHorizon = min(horizon, left)
+	if c.budget.reportsCache {
+		previewHorizon = min(horizon, minFutureReads)
+		if left := minFutureReads - float64(c.seen-c.scope.started); c.scope.architect && left > 0 {
+			previewHorizon = min(previewHorizon, left)
+		}
 	}
 	unit := c.budget.rebuild
 	expired := c.expired()
@@ -399,7 +405,7 @@ func (c *cachePlan) apply(a *Archive, stats *Projection) int {
 func (c *cachePlan) archiveReads(a *Archive, best int) bool {
 	for i := len(c.pending) - 1; i >= best; i-- {
 		cut := c.pending[i]
-		if cut.ready == 0 {
+		if cut.archive && cut.ready <= c.seen {
 			o := cut.o
 			if _, ok := a.StoreHistory(o.id, o.tool, o.text); !ok {
 				c.pending = slices.Delete(c.pending, i, i+1)

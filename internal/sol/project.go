@@ -7,6 +7,16 @@ import (
 
 const previewSends = 2
 
+// A branch may start in the middle of a task. Require a user turn before
+// treating unscoped reads as ordinary chat history.
+type historyMode uint8
+
+const (
+	awaitUser historyMode = iota
+	ordinaryChat
+	workflowChat
+)
+
 // Projection measures only the additional reduction on one outgoing request.
 type Projection struct {
 	Previews, Reads, SavedBytes       int
@@ -22,6 +32,11 @@ type observation struct {
 	message        map[string]any
 	offset         int
 	id, tool, text string
+}
+
+func historyCut(o observation, ready int) cacheCut {
+	_, item := historyItem(o.id, o.tool, o.text)
+	return cacheCut{o: o, short: receipt(o, item, false), ready: ready, archive: true}
 }
 
 func receipt(o observation, item Item, preview bool) string {
@@ -124,12 +139,31 @@ func singleText(m map[string]any) string {
 	return text
 }
 
+func (c *cachePlan) considerRead(a *Archive, mode historyMode, o observation) {
+	ready := c.seen + previewSends
+	if strings.HasPrefix(o.text, "[DevFlow 已精简 ") {
+		if item, ok := a.MatchPreview(o.tool, o.text); ok {
+			c.pending = append(c.pending, cacheCut{o: o, short: receipt(o, item, true), ready: ready})
+		}
+		return // Never archive a preview as the original.
+	}
+	if o.tool == "bash" || len(o.text) < HistoryThreshold || len(o.text) > ArchiveLimit {
+		return
+	}
+	if c.scope.taskID != "" || c.scope.architect {
+		c.scope.reads = append(c.scope.reads, o)
+	} else if mode == ordinaryChat {
+		c.pending = append(c.pending, historyCut(o, ready))
+	}
+}
+
 // Project edits only the SDK's request copy. Replay the same deterministic
 // schedule after a retry or reload. Only completed assistant replies age a
-// preview, so calling this hook twice without a reply cannot advance it.
+// result, so calling this hook twice without a reply cannot advance it.
 func (a *Archive) Project(messages []any) Projection {
 	var stats Projection
 	var plan cachePlan
+	var mode historyMode
 	models := a.policies()
 	calls := make(map[string]map[string]any)
 	for _, raw := range messages {
@@ -179,13 +213,18 @@ func (a *Archive) Project(messages []any) Projection {
 			}
 		case "user":
 			plan.waiting = false
+			if mode != workflowChat {
+				mode = ordinaryChat
+			}
 		case "custom":
 			switch m["customType"] {
 			case "devflow.task":
+				mode = workflowChat
 				plan.waiting = false
 				dispatch, _ := m["content"].(string)
 				plan.scope = plan.scope.dispatch(dispatch, plan.seen)
 			case "devflow.replan":
+				mode = workflowChat
 				plan.waiting = false
 				plan.scope = readScope{architect: true, started: plan.seen}
 			}
@@ -211,7 +250,16 @@ func (a *Archive) Project(messages []any) Projection {
 					plan.scope = readScope{architect: architect, started: plan.seen}
 				}
 			case "task_workflow":
+				if args["action"] == "status" || (args["action"] == "plan" && strings.HasPrefix(text, "当前工作流策略为 auto，")) {
+					continue
+				}
+				// Blocked or paused tasks can have no current dispatch. Only
+				// a verified final receipt allows a later user turn to start fresh.
+				mode = workflowChat
 				if plan.scope.closes(args, text) {
+					if strings.HasPrefix(text, "工作流全部任务已完成") {
+						mode = awaitUser
+					}
 					plan.flow.close(args, plan.scope.taskID, plan.seen-plan.scope.started)
 					plan.closeReads(plan.scope.reads)
 					plan.scope = readScope{}
@@ -219,16 +267,7 @@ func (a *Archive) Project(messages []any) Projection {
 					plan.scope = readScope{}
 				}
 			case "read", "ls", "grep", "find", "bash":
-				o := observation{message: m, offset: pos, id: id, tool: tool, text: text}
-				if strings.HasPrefix(text, "[DevFlow 已精简 ") {
-					item, ok := a.MatchPreview(tool, text)
-					if !ok {
-						continue // Do not re-archive a preview as if it were the original.
-					}
-					plan.pending = append(plan.pending, cacheCut{o, receipt(o, item, true), plan.seen + previewSends})
-				} else if tool != "bash" && (plan.scope.taskID != "" || plan.scope.architect) && len(text) >= HistoryThreshold {
-					plan.scope.reads = append(plan.scope.reads, o)
-				}
+				plan.considerRead(a, mode, observation{message: m, offset: pos, id: id, tool: tool, text: text})
 			}
 		}
 	}

@@ -242,6 +242,91 @@ func TestProjectReadScope(t *testing.T) {
 	}
 }
 
+func TestOrdinaryReadAgesBeforeArchiving(t *testing.T) {
+	var a Archive
+	text := strings.Repeat("普通会话证据\n", 450)
+	history := []any{message{"role": "user", "content": "检查实现"}}
+	history = append(history, exchange("file", "read", text, nil)...)
+	original := history[2].(message)
+	for _, stop := range []string{"error", "length", "toolUse", "aborted", "stop"} {
+		if p := projectCopy(&a, history); p != (Projection{}) || len(a.items) != 0 {
+			t.Fatalf("premature cut before %s: %+v", stop, p)
+		}
+		history = append(history, message{"role": "assistant", "stopReason": stop})
+	}
+	first := projectCopy(&a, history)
+	if first.Previews != 1 || first.Reads != 0 || first.PreviewSavedBytes == 0 || len(a.items) != 1 {
+		t.Fatalf("missing L2 cut: %+v", first)
+	}
+	if again := projectCopy(&a, history); again != first || len(a.items) != 1 || singleText(original) != text {
+		t.Fatalf("projection changed session history: %+v", again)
+	}
+	item := a.items[0]
+	got, err := a.Lookup(Query{Action: "recall", ID: item.ID})
+	if err != nil || got.(map[string]any)["text"] != text {
+		t.Fatal("ordinary archive did not preserve the original")
+	}
+	a.Project(history)
+	if !strings.Contains(singleText(original), item.ID) {
+		t.Fatal("missing archive reference")
+	}
+}
+
+func TestOrdinaryReadScope(t *testing.T) {
+	user := message{"role": "user", "content": "继续检查"}
+	task := message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]"}
+	role := exchange("role", "switch_role", "已确认职责", message{"role": "architect"})
+	finish := func(text string) []any {
+		return append([]any{user, task}, exchange("done", "task_workflow", text, message{
+			"action": "complete", "taskId": "T1", "completionSummary": "已验证",
+		})...)
+	}
+	blocked := append([]any{user, task}, exchange("pause", "task_workflow", "任务已暂停阻塞。", message{"action": "block"})...)
+	skipped := append([]any{user}, role...)
+	skipped = append(skipped, exchange("plan", "task_workflow", "当前工作流策略为 auto，已跳过队列编排。", message{"action": "plan"})...)
+	skipped = append(skipped, exchange("dev", "switch_role", "已确认职责", message{"role": "developer-test"})...)
+	for _, tc := range []struct {
+		name   string
+		before []any
+		tool   string
+		want   int
+	}{
+		{"no user", nil, "read", 0},
+		{"planning", append([]any{user}, role...), "read", 0},
+		{"active", []any{user, task, user}, "grep", 0},
+		{"paused", append(blocked, user), "read", 0},
+		{"between tasks", append(finish("当前任务已完成。"), user), "ls", 0},
+		{"after workflow", append(finish("工作流全部任务已完成！"), user), "find", 1},
+		{"skipped workflow", skipped, "ls", 1},
+		{"status only", append([]any{user}, exchange("status", "task_workflow", "无工作流", message{"action": "status"})...), "grep", 1},
+		{"shell output", []any{user}, "bash", 0},
+		{"recall", []any{user}, "devflow_obs", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a Archive
+			history := append(tc.before, exchange("op", tc.tool, strings.Repeat("x", HistoryThreshold), nil)...)
+			for range previewSends {
+				history = append(history, message{"role": "assistant", "stopReason": "stop"})
+			}
+			if got := a.Project(history); got.Previews != tc.want || got.Reads != 0 || len(a.items) != tc.want {
+				t.Fatalf("projection = %+v, archived %d, want %d", got, len(a.items), tc.want)
+			}
+		})
+	}
+}
+
+func TestOrdinaryReadNeedsArchiveSpace(t *testing.T) {
+	a := Archive{nextSlot: maxItems * 3 / 4}
+	text := strings.Repeat("a", HistoryThreshold)
+	history := append([]any{message{"role": "user"}}, exchange("file", "read", text, nil)...)
+	for range previewSends {
+		history = append(history, message{"role": "assistant", "stopReason": "stop"})
+	}
+	if got := a.Project(history); got != (Projection{}) || singleText(history[2].(message)) != text || len(a.items) != 0 {
+		t.Fatalf("changed unarchived result: %+v", got)
+	}
+}
+
 func TestProjectionPreservesUnverifiedResults(t *testing.T) {
 	var a Archive
 	preview, _, _, _ := a.Store("bash", strings.Repeat("log line\n", 1000), false)
