@@ -31,7 +31,7 @@ const (
 	// remaining before the 85% handoff ceiling.
 	minFutureReads    = 16.0
 	maxFutureReads    = 64.0
-	handoffCeiling    = 0.85
+	handoffPercent    = 85
 	priorTurnGrowth   = 1500.0
 	growthPriorWeight = 4.0
 )
@@ -250,7 +250,9 @@ func (c *cachePlan) horizon() float64 {
 	if c.budget.window <= 0 || c.budget.used <= 0 {
 		return life
 	}
-	room := handoffCeiling*float64(c.budget.window) - c.budget.used
+	// Apply the integer percentage before subtracting usage. A fused
+	// 0.85*window-used can put exactly 32 reads just below the cutoff.
+	room := float64(c.budget.window)*handoffPercent/100 - c.budget.used
 	if room <= 0 {
 		return 1
 	}
@@ -296,6 +298,13 @@ func (c *cachePlan) closeReads(reads []observation) {
 	})
 }
 
+// Only share prefix risk at dispatch, with another verified task in the
+// queue and room for at least two short chats before the window fills.
+func (c *cachePlan) longWorkflowHandoff(horizon float64) bool {
+	return c.seen == c.scope.started && c.flow.remaining[c.scope.taskID] && len(c.flow.remaining) > 1 &&
+		c.budget.window > 0 && c.budget.used > 0 && horizon >= 2*minFutureReads
+}
+
 // Only bytes already sent in the previous prompt need rebuilding. Its
 // assistant response and the newly produced tool results are still uncached.
 // Scan candidate suffixes newest first. Saving S bytes for R future reads
@@ -304,6 +313,7 @@ func (c *cachePlan) closeReads(reads []observation) {
 // An expired prefix is rebuilt anyway, so every ready cut is free.
 func (c *cachePlan) bestSuffix() (int, int) {
 	horizon := c.horizon()
+	longHandoff := c.longWorkflowHandoff(horizon)
 	// While planning, a handoff may soon rebuild the same range for L3.
 	// Only do a separate L2 rewrite if it can pay back before then. Release
 	// this limit after one short chat even if planning never completes.
@@ -315,7 +325,7 @@ func (c *cachePlan) bestSuffix() (int, int) {
 	unit := c.budget.rebuild
 	expired := c.expired()
 	best, costBytes := len(c.pending), 0
-	benefit, guardedBenefit := 0.0, 0.0
+	benefit, bestReadGain := 0.0, 0.0
 	saved, reads, bestReads := 0, 0, 0
 	for i := len(c.pending) - 1; i >= 0; i-- {
 		cut := c.pending[i]
@@ -338,15 +348,21 @@ func (c *cachePlan) bestSuffix() (int, int) {
 		}
 		gain := life*float64(saved) - float64(base)*unit
 		guardedGain := life*float64(saved) - float64(guarded)*unit
-		// Extending a profitable recent L3 group to older reads must
-		// also pay for the additional prefix at risk.
-		if bestReads > 0 && reads > bestReads && guardedGain <= guardedBenefit {
+		if guardedGain <= 0 || gain <= benefit {
 			continue
 		}
-		if guardedGain > 0 && gain > benefit {
-			best, benefit, costBytes = i, gain, guarded
-			bestReads, guardedBenefit = reads, guardedGain
+		// Older L3 reads must justify their incremental rebuild. On long
+		// handoffs split the additional reserve evenly between those reads
+		// and the batch. The full reserve still gates and prices the batch.
+		readGain := guardedGain
+		if longHandoff {
+			readGain = (gain + guardedGain) / 2
 		}
+		if bestReads > 0 && reads > bestReads && readGain <= bestReadGain {
+			continue
+		}
+		best, benefit, costBytes = i, gain, guarded
+		bestReads, bestReadGain = reads, readGain
 	}
 	return best, costBytes
 }

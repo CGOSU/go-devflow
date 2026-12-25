@@ -274,6 +274,69 @@ func TestOlderReadsMustCoverAdditionalReserve(t *testing.T) {
 	if best, cost := c.bestSuffix(); best != 0 || cost != 3500 {
 		t.Fatalf("a recoverable prefix should allow both reads: %d, %d", best, cost)
 	}
+
+	// Even at a long handoff, the older group must cover half the extra
+	// reserve. Moving its anchor one turn further back exceeds that limit.
+	c.scope = readScope{taskID: "A", started: c.seen}
+	c.flow = workflowHorizon{remaining: map[string]bool{"A": true, "B": true}, replies: 48, samples: 1}
+	c.budget.window, c.budget.used = 200000, 13500
+	c.boundaries[0].seen = 44
+	if best, cost := c.bestSuffix(); best != 0 || cost != 13500 {
+		t.Fatalf("expected both reads with the full reserve: %d, %d", best, cost)
+	}
+	c.boundaries[0].seen = 43
+	if best, cost := c.bestSuffix(); best != 1 || cost != 2000 {
+		t.Fatalf("older reads ignored their share of the reserve: %d, %d", best, cost)
+	}
+	// Half the incremental reserve would still be affordable, but the
+	// full batch costs 31000*24 units against 10500*64 saved.
+	c.boundaries[0].seen, c.boundaries[1].seen = 37, 41
+	if best, cost := c.bestSuffix(); best != 1 || cost != 21250 {
+		t.Fatalf("entire batch must clear the full reserve: %d, %d", best, cost)
+	}
+}
+
+func TestLongWorkflowReadReplay(t *testing.T) {
+	// Two groups from the first dispatch of a three-task workflow. Offsets
+	// exclude bytes already removed before this handoff. Extending the
+	// recent group saves another 11231 bytes over an estimated 48 reads.
+	c := cachePlan{
+		seen: 27, cachedEnd: 106863,
+		scope:  readScope{taskID: "T1", started: 27},
+		budget: cacheBudget{reportsCache: true, prompt: 34149, used: 34268, window: 272000, rebuild: 19},
+		boundaries: []promptBoundary{
+			{seen: 2, tokens: 4838},
+			{seen: 11, tokens: 13633, offset: 29650},
+			{seen: 27, tokens: 34149, offset: 106863},
+		},
+		pending: []cacheCut{
+			{o: observation{text: strings.Repeat("a", 11231), offset: 100}},
+			{o: observation{text: strings.Repeat("b", 59115), offset: 29750}},
+		},
+	}
+	c.flow.close(message{"action": "plan", "tasks": []any{message{}, message{}, message{}}}, "", 0)
+	if best, cost := c.bestSuffix(); best != 0 || cost != 50950 {
+		t.Fatalf("expected earlier group and full forecast: %d, %d", best, cost)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*cachePlan)
+	}{
+		{"already running", func(p *cachePlan) { p.scope.started-- }},
+		{"unknown window", func(p *cachePlan) { p.budget.window = 0 }},
+		{"missing usage", func(p *cachePlan) { p.budget.used = 0 }},
+		{"final task", func(p *cachePlan) {
+			p.flow = workflowHorizon{remaining: map[string]bool{"T1": true}, replies: 80, samples: 1}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := c
+			tc.change(&plan)
+			if best, cost := plan.bestSuffix(); best != 1 || cost != 19236 {
+				t.Fatalf("expected recent group only: %d, %d", best, cost)
+			}
+		})
+	}
 }
 
 func TestWorkflowHorizonRespectsWindowAndTaskEnd(t *testing.T) {
@@ -290,6 +353,20 @@ func TestWorkflowHorizonRespectsWindowAndTaskEnd(t *testing.T) {
 	c.scope.started = c.seen
 	if got := c.horizon(); got != 64 {
 		t.Fatalf("a long queue exceeded the horizon limit: %g", got)
+	}
+	c.budget.window, c.budget.used = 200000, 122000
+	c.firstUsed, c.firstSeen = c.budget.used, c.seen
+	if !c.longWorkflowHandoff(c.horizon()) {
+		t.Fatalf("expected to share the reserve at 32 reads, got %g", c.horizon())
+	}
+	c.scope.taskID = "unknown"
+	if c.longWorkflowHandoff(c.horizon()) {
+		t.Fatal("unverified dispatch shared the reserve")
+	}
+	c.scope.taskID = "A"
+	c.budget.used++
+	if c.longWorkflowHandoff(c.horizon()) {
+		t.Fatal("a long queue cannot override less than 32 reads of window headroom")
 	}
 	c.budget.window, c.budget.used = 100000, 84900
 	if got := c.horizon(); got != 1 {
