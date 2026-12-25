@@ -11,6 +11,11 @@ const previewSends = 2
 type Projection struct {
 	Previews, Reads, SavedBytes       int
 	PreviewSavedBytes, ReadSavedBytes int
+	// Only newly shortened results on this request contribute to the forecast.
+	NewSavedTokens, RebuildTokens int
+	PreviousPromptTokens          int
+	PreviousReportedCache         bool
+	RebuildPremium                float64 // extra cost per token, in cache-read units
 }
 
 type observation struct {
@@ -111,21 +116,33 @@ func (a *Archive) Project(messages []any) Projection {
 		switch m["role"] {
 		case "assistant":
 			clear(calls)
-			if !validReply(m) {
-				// A failed attempt may still have refreshed the cache.
-				plan.observe(m)
-				continue
+			// Reproduce a sent projection before observing that reply's usage.
+			stop, _ := m["stopReason"].(string)
+			paid := SuccessfulRequest(stop)
+			if paid {
+				plan.apply(a, &stats)
 			}
-			plan.apply(a, &stats)
 			plan.observe(m)
-			plan.seen++
-			plan.cachedEnd = pos
 			provider, _ := m["provider"].(string)
 			model, _ := m["model"].(string)
-			plan.budget = models[modelKey{provider, model}].budget(m)
-			if plan.firstUsed == 0 && plan.budget.used > 0 {
-				plan.firstUsed = plan.budget.used
-				plan.firstSeen = plan.seen
+			key := modelKey{provider, model}
+			budget := models[key].budget(m)
+			if budget.prompt > 0 {
+				// PiG counts nonzero usage even on an interrupted request.
+				plan.previousPrompt = budget.prompt
+				plan.reportedCache = plan.reportedCache || budget.reportsCache
+			}
+			if !paid {
+				continue
+			}
+			// A truncated reply consumed this projection without completing a
+			// turn. Keep its boundary, but don't age previews or accept tools.
+			if stop != "length" {
+				plan.seen++
+			}
+			plan.recordPrompt(pos, stats.SavedBytes, key, budget)
+			if stop == "length" {
+				continue
 			}
 			blocks, _ := m["content"].([]any)
 			for _, block := range blocks {
@@ -188,10 +205,20 @@ func (a *Archive) Project(messages []any) Projection {
 			}
 		}
 	}
-	plan.apply(a, &stats)
+	before := stats.SavedBytes
+	rebuild := plan.apply(a, &stats)
+	if stats.SavedBytes > before {
+		stats.NewSavedTokens = (stats.SavedBytes - before) / 4
+		stats.RebuildTokens = (rebuild + 3) / 4
+		stats.PreviousPromptTokens = plan.previousPrompt
+		stats.PreviousReportedCache = plan.reportedCache
+		stats.RebuildPremium = plan.budget.rebuild
+	}
 	return stats
 }
 
-func validReply(m map[string]any) bool {
-	return m["role"] == "assistant" && (m["stopReason"] == "stop" || m["stopReason"] == "toolUse")
+// SuccessfulRequest identifies replies that commit the projected request
+// both in the live usage meter and when replaying the branch.
+func SuccessfulRequest(stop string) bool {
+	return stop == "stop" || stop == "toolUse" || stop == "length"
 }

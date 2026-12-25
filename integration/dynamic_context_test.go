@@ -162,6 +162,8 @@ type usageRecord struct {
 	RunID                          int64
 	StartedAt, DurationMS          int64
 	Seq, L1Saved, L2Saved, L3Saved int
+	NewSavedTokens                 int
+	RebuildTokens, CacheRead       *int
 }
 
 func (p projectionCheck) check(t *testing.T, log []byte, sends int, settled bool) []usageRecord {
@@ -202,6 +204,13 @@ func (p projectionCheck) check(t *testing.T, log []byte, sends int, settled bool
 	}
 	t.Logf("settled=%t, projected replies=%d, L2=%d L3=%d", settled, sends, progress[sends-1].L2Saved, progress[sends-1].L3Saved)
 	for i, snapshot := range progress {
+		if i == 0 {
+			if snapshot.NewSavedTokens != (p.l2Bytes+p.l3Bytes)/4 || snapshot.RebuildTokens == nil || snapshot.CacheRead == nil {
+				t.Errorf("missing initial rebuild forecast or usage: %+v", snapshot)
+			}
+		} else if snapshot.NewSavedTokens != 0 || snapshot.RebuildTokens != nil || snapshot.CacheRead != nil {
+			t.Errorf("repeated rebuild on reuse: %+v", snapshot)
+		}
 		if snapshot.RunID == 0 || snapshot.RunID != progress[0].RunID || snapshot.StartedAt != progress[0].StartedAt ||
 			snapshot.Seq != i+1 || snapshot.L2Saved != (i+1)*p.l2Bytes/4 || snapshot.L3Saved != (i+1)*p.l3Bytes/4 {
 			t.Errorf("unexpected cumulative progress after reply %d: %+v", i+1, snapshot)

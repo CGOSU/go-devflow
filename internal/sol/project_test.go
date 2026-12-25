@@ -263,3 +263,47 @@ func TestProjectionPreservesUnverifiedResults(t *testing.T) {
 		})
 	}
 }
+
+// Editing the last read in a parallel batch also risks everything after the
+// preceding prompt boundary, including the other (unchanged) tool results.
+func TestPreviewProtectsSharedPrompt(t *testing.T) {
+	var a Archive
+	preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+	batch := exchange("big", "read", preview, nil)
+	sibling := exchange("sibling", "read", strings.Repeat("a", 16000), nil)
+	batch[0].(message)["content"] = append(sibling[0].(message)["content"].([]any), batch[0].(message)["content"].([]any)...)
+	history := []any{batch[0], sibling[1], batch[1]}
+	history = append(history, exchange("more", "bash", "ok", nil)...)
+	history = append(history, exchange("next", "bash", "ok", nil)...)
+	for i, tokens := range map[int]int{0: 10000, 3: 15000, 5: 15100} {
+		history[i].(message)["usage"] = message{"cacheRead": tokens}
+	}
+	if got := projectCopy(&a, history); got.Previews != 0 {
+		t.Fatalf("shortening the last result would risk the whole batch: %+v", got)
+	}
+}
+
+func TestRebuildForecastOnlyForFirstPaidRequest(t *testing.T) {
+	var a Archive
+	preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+	history := exchange("big", "read", preview, nil)
+	history = append(history, exchange("one", "bash", "ok", nil)...)
+	history = append(history, exchange("two", "bash", "ok", nil)...)
+	history[4].(message)["usage"] = message{"input": 2, "cacheRead": 8000, "cacheWrite": 100, "output": 300}
+	first := projectCopy(&a, history)
+	if first.NewSavedTokens != first.SavedBytes/4 || first.NewSavedTokens == 0 || first.RebuildTokens <= 0 ||
+		first.PreviousPromptTokens != 8102 || !first.PreviousReportedCache {
+		t.Fatalf("wrong first forecast: %+v", first)
+	}
+	failed := message{"role": "assistant", "stopReason": "error"}
+	if retry := projectCopy(&a, append(history, failed)); retry != first {
+		t.Fatalf("failed request changed forecast: %+v", retry)
+	}
+	for _, stop := range []string{"stop", "toolUse", "length"} {
+		later := message{"role": "assistant", "stopReason": stop, "usage": message{"cacheRead": 11000}}
+		again := projectCopy(&a, append(history, later))
+		if again.SavedBytes != first.SavedBytes || again.NewSavedTokens != 0 || again.RebuildTokens != 0 {
+			t.Errorf("%s counted a previous cut twice: %+v", stop, again)
+		}
+	}
+}

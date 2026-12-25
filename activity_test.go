@@ -1,6 +1,7 @@
 package devflow
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -122,25 +123,25 @@ func TestRunUsageCountsSuccessfulProjectionsOnce(t *testing.T) {
 	p := sol.Projection{PreviewSavedBytes: 400, ReadSavedBytes: 800}
 	m.setProjection(p)
 	m.setProjection(p)
-	first, ok := m.finishRequest("toolUse")
+	first, ok := m.finishRequest("toolUse", nil)
 	if !ok || first.RunID == 0 || first.Seq != 1 || first.L2Saved != 100 || first.L3Saved != 200 {
 		t.Fatalf("missing first projection: %+v", first)
 	}
-	if _, ok := m.finishRequest("stop"); ok {
+	if _, ok := m.finishRequest("stop", nil); ok {
 		t.Fatal("duplicate message_end recorded")
 	}
 	for _, reason := range []string{"aborted", "error"} {
 		m.setProjection(p)
-		if _, ok := m.finishRequest(reason); ok {
+		if _, ok := m.finishRequest(reason, nil); ok {
 			t.Fatalf("recorded %s", reason)
 		}
 	}
 	m.setProjection(sol.Projection{})
-	if _, ok := m.finishRequest("stop"); ok {
+	if _, ok := m.finishRequest("stop", nil); ok {
 		t.Fatal("recorded unchanged totals")
 	}
 	m.setProjection(p)
-	second, ok := m.finishRequest("stop")
+	second, ok := m.finishRequest("stop", nil)
 	if !ok || second.RunID != first.RunID || second.Seq != 2 || second.L2Saved != 200 || second.L3Saved != 400 {
 		t.Fatalf("incorrect cumulative progress: %+v", second)
 	}
@@ -164,14 +165,80 @@ func TestProgressAccumulatesPartialTokens(t *testing.T) {
 	m.beginTurn()
 	for i := 1; i <= 4; i++ {
 		m.setProjection(sol.Projection{PreviewSavedBytes: 1, ReadSavedBytes: 3})
-		progress, ok := m.finishRequest("length")
+		progress, ok := m.finishRequest("length", nil)
 		if ok != (i > 1) || progress.L2Saved != i/4 || progress.L3Saved != 3*i/4 {
 			t.Fatalf("request %d: %+v, emitted=%t", i, progress, ok)
 		}
 	}
 	m.reset()
 	m.setProjection(sol.Projection{PreviewSavedBytes: 100})
-	if _, ok := m.finishRequest("toolUse"); ok {
+	if _, ok := m.finishRequest("toolUse", nil); ok {
 		t.Fatal("previous session leaked a late reply")
+	}
+}
+
+func TestProgressRecordsRebuildOnlyForNewCuts(t *testing.T) {
+	m := newSavingsMeter()
+	m.beginTurn()
+	p := sol.Projection{ReadSavedBytes: 8000, NewSavedTokens: 2000, RebuildTokens: 4500, PreviousPromptTokens: 12000, RebuildPremium: 24}
+	usage := map[string]any{"input": 3, "cacheRead": 5300.0, "cacheWrite": 4697}
+	m.setProjection(p)
+	first, ok := m.finishRequest("toolUse", usage)
+	if !ok {
+		t.Fatal("missing progress after a new cut")
+	}
+	m.setProjection(p)
+	m.setProjection(sol.Projection{ReadSavedBytes: p.ReadSavedBytes})
+	next, ok := m.finishRequest("stop", usage)
+	if !ok || next.L3Saved != 4000 || next.NewSavedTokens != 0 || next.RebuildTokens != nil || next.CacheRead != nil || next.MissedTokens != nil || next.BreakEvenReads != nil {
+		t.Fatalf("a replay must only update cumulative savings: %+v", next)
+	}
+	// Older readers decode every field as an integer.
+	b, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]int64
+	if err := json.Unmarshal(b, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if fields["newSavedTokens"] != 2000 || fields["rebuildTokens"] != 4500 || fields["cacheRead"] != 5300 || fields["missedTokens"] != 4700 || fields["breakEvenReads"] != 57 {
+		t.Fatalf("unexpected rebuild counters: %s", b)
+	}
+}
+
+func TestRebuildMissUsesPromptOverlapAndCacheHistory(t *testing.T) {
+	m := newSavingsMeter()
+	m.beginTurn()
+	p := sol.Projection{PreviewSavedBytes: 400, NewSavedTokens: 100, PreviousPromptTokens: 5000}
+	for _, tc := range []struct {
+		name               string
+		previousCache      bool
+		input, read, write int
+		wantMiss           int // -1 means no measurement
+	}{
+		{"no usage", true, 0, 0, 0, -1},
+		{"cache never reported", false, 8000, 0, 0, -1},
+		{"cold after prior hit", true, 8000, 0, 0, 5000},
+		{"at noise floor", true, 2000, 3976, 0, 0},
+		{"above noise floor", false, 0, 3975, 2000, 1025},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p.PreviousReportedCache = tc.previousCache
+			m.setProjection(p)
+			got, ok := m.finishRequest("stop", map[string]any{"input": tc.input, "cacheRead": tc.read, "cacheWrite": tc.write})
+			if !ok || got.RebuildTokens == nil || *got.RebuildTokens != 0 {
+				t.Fatal("a free rewrite still has a prediction")
+			}
+			if tc.wantMiss < 0 {
+				if got.MissedTokens != nil {
+					t.Fatal("unknown cache usage reported as a miss")
+				}
+				return
+			}
+			if got.CacheRead == nil || *got.CacheRead != int64(tc.read) || got.MissedTokens == nil || *got.MissedTokens != int64(tc.wantMiss) {
+				t.Fatalf("incorrect cache measurement: %+v", got)
+			}
+		})
 	}
 }

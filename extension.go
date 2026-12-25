@@ -277,7 +277,8 @@ func (c *controller) observeActivity(ctx sdk.Context, kind string, ev map[string
 			c.mu.Lock()
 			if m["role"] == "assistant" {
 				c.lastAssistantStop, _ = m["stopReason"].(string)
-				progress, changed = c.savings.finishRequest(c.lastAssistantStop)
+				usage, _ := m["usage"].(map[string]any)
+				progress, changed = c.savings.finishRequest(c.lastAssistantStop, usage)
 			}
 			c.observeProgressLocked(m)
 			c.mu.Unlock()

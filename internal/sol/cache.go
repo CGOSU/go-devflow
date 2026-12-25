@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"sort"
 )
 
 // Keep each model's first known window and prices for this session. Replaying
@@ -36,10 +37,12 @@ const (
 )
 
 type cacheBudget struct {
-	rebuild float64 // extra cost of rebuilding one cached byte, in cache-read units
-	used    float64 // latest observed prompt+output tokens (0 when absent)
-	window  int     // model context window (0 when unknown)
-	ttl     float64 // milliseconds; zero when unknown
+	prompt       int // reported input, including cache reads and writes
+	reportsCache bool
+	rebuild      float64 // extra cost of rebuilding one cached byte, in cache-read units
+	used         float64 // latest observed prompt+output tokens (0 when absent)
+	window       int     // model context window (0 when unknown)
+	ttl          float64 // milliseconds; zero when unknown
 }
 
 func (a *Archive) RememberModel(provider, id string, window int, input, read, write float64) {
@@ -115,9 +118,11 @@ func (p cachePolicy) budget(reply map[string]any) cacheBudget {
 		unit = max(unit, write)
 	}
 	b := cacheBudget{
-		rebuild: unit - 1,
-		used:    max(numeric(u["totalTokens"]), in+read+written+numeric(u["output"])),
-		window:  p.window,
+		prompt:       int(in + read + written),
+		reportsCache: read+written > 0,
+		rebuild:      unit - 1,
+		used:         max(numeric(u["totalTokens"]), in+read+written+numeric(u["output"])),
+		window:       p.window,
 	}
 	if long, ok := u["cacheWrite1h"]; ok {
 		// A request that wrote nothing does not reveal its retention.
@@ -165,7 +170,18 @@ type cacheCut struct {
 	ready int // zero for completed reads, otherwise the first eligible L2 reply count
 }
 
+// An observed prompt ends immediately before its assistant reply. Tool calls
+// in that reply share one boundary, even if the results arrive separately.
+type promptBoundary struct {
+	offset, seen, tokens int
+	saved                int // bytes already removed when this prompt was sent
+}
+
 type cachePlan struct {
+	model                   modelKey
+	boundaries              []promptBoundary
+	previousPrompt          int
+	reportedCache           bool
 	pending                 []cacheCut
 	seen, offset, cachedEnd int
 	budget                  cacheBudget
@@ -176,6 +192,52 @@ type cachePlan struct {
 	// the latest message of any kind. Both come from history, so a replay
 	// reaches the same decision as the original request.
 	touched, last float64
+}
+
+func (c *cachePlan) recordPrompt(pos, saved int, key modelKey, budget cacheBudget) {
+	c.cachedEnd, c.budget = pos, budget
+	if c.firstUsed == 0 && budget.used > 0 {
+		c.firstUsed, c.firstSeen = budget.used, c.seen
+	}
+	if key != c.model {
+		c.model, c.boundaries = key, c.boundaries[:0]
+	}
+	if budget.prompt > 0 {
+		c.boundaries = append(c.boundaries, promptBoundary{pos, c.seen, budget.prompt, saved})
+	}
+}
+
+func (c *cachePlan) unchangedPrefix(offset int) []promptBoundary {
+	n := sort.Search(len(c.boundaries), func(i int) bool { return c.boundaries[i].offset > offset })
+	return c.boundaries[:n]
+}
+
+// Price the whole group once, starting at the last intact prompt before it.
+// Both costs use the same four-byte token equivalents as the savings.
+func (c *cachePlan) rebuildBytes(offset, saved int) (base, guarded int) {
+	prefix := c.unchangedPrefix(offset)
+	if len(prefix) == 0 || !c.budget.reportsCache || c.budget.prompt <= 0 {
+		suffix := max(0, c.cachedEnd-offset-saved)
+		return suffix, suffix
+	}
+	anchor := prefix[len(prefix)-1]
+	last := c.boundaries[len(c.boundaries)-1]
+	// Only reductions made since the anchor can fall inside this suffix.
+	span := last.offset - anchor.offset - (last.saved - anchor.saved)
+	base = max(0, span-saved)
+	// Use the observed token density if this span is denser than 4 B/token.
+	if delta := last.tokens - anchor.tokens; span > 0 && delta > span/4 {
+		base = int(math.Ceil(float64(base) * float64(delta) * 4 / float64(span)))
+	}
+	// A low-density suffix cannot cost more than the entire prior prompt.
+	base = min(base, last.tokens*4)
+	// Gradually reserve for losing the older prefix as well. These are
+	// conservative planning horizons, independent of provider TTLs.
+	const recent = 16
+	depth := min(recent, max(0, last.seen-anchor.seen-recent))
+	reserve := anchor.tokens * 4 * depth / recent
+	remaining := max(0, last.tokens*4-saved)
+	return base, max(base, min(remaining, base+reserve))
 }
 
 func (c *cachePlan) horizon() float64 {
@@ -235,13 +297,11 @@ func (c *cachePlan) closeReads(reads []observation) {
 // pays for rebuilding B remaining bytes if R*S > B*(rebuild/read - 1), where
 // rebuild is the cache-write price, or the input price without billed writes.
 // An expired prefix is rebuilt anyway, so every ready cut is free.
-func (c *cachePlan) bestSuffix() int {
+func (c *cachePlan) bestSuffix() (int, int) {
 	horizon := c.horizon()
 	unit := c.budget.rebuild
-	if c.expired() {
-		unit = 0
-	}
-	best := len(c.pending)
+	expired := c.expired()
+	best, costBytes := len(c.pending), 0
 	benefit := 0.0
 	saved := 0
 	for i := len(c.pending) - 1; i >= 0; i-- {
@@ -250,30 +310,37 @@ func (c *cachePlan) bestSuffix() int {
 			continue
 		}
 		saved += len(cut.o.text) - len(cut.short)
-		rebuild := max(0, c.cachedEnd-cut.o.offset-saved)
-		gain := horizon*float64(saved) - float64(rebuild)*unit
-		if gain > benefit {
-			best, benefit = i, gain
+		var base, guarded int
+		if !expired {
+			base, guarded = c.rebuildBytes(cut.o.offset, saved)
+		}
+		// Reject plans that cannot cover the reserve. Rank survivors by normal
+		// cost so a large reserve cannot make even earlier edits look free.
+		reads := horizon * float64(saved)
+		gain := reads - float64(base)*unit
+		if reads > float64(guarded)*unit && gain > benefit {
+			best, benefit, costBytes = i, gain, guarded
 		}
 	}
-	return best
+	return best, costBytes
 }
 
-func (c *cachePlan) apply(a *Archive, stats *Projection) {
+func (c *cachePlan) apply(a *Archive, stats *Projection) int {
 	// The completion receipt may be followed by a handoff to a new session.
 	if c.waiting || len(c.pending) == 0 {
-		return
+		return 0
 	}
 	for {
-		best := c.bestSuffix()
+		best, costBytes := c.bestSuffix()
 		if best == len(c.pending) {
-			return
+			return 0
 		}
 		// A failed archive must not subsidize other rewrites. Reprice the
 		// remaining candidates before changing any messages.
 		if !c.archiveReads(a, best) {
 			continue
 		}
+		c.boundaries = c.unchangedPrefix(c.pending[best].o.offset)
 		kept := c.pending[:best]
 		for _, cut := range c.pending[best:] {
 			if cut.ready > c.seen {
@@ -283,7 +350,7 @@ func (c *cachePlan) apply(a *Archive, stats *Projection) {
 			stats.shorten(cut.o, cut.short, cut.ready != 0)
 		}
 		c.pending = kept
-		return
+		return costBytes
 	}
 }
 

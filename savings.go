@@ -2,6 +2,7 @@ package devflow
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"sync"
 	"time"
@@ -81,14 +82,14 @@ func (m *savingsMeter) beginTurn() {
 
 // The host may rebuild context several times or abort before sending. Charge
 // the last projection once, and only when the corresponding reply succeeds.
-func (m *savingsMeter) finishRequest(stop string) (runProgress, bool) {
+func (m *savingsMeter) finishRequest(stop string, usage map[string]any) (runProgress, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.pending || m.started.IsZero() {
 		return runProgress{}, false
 	}
 	m.pending = false
-	if stop != "stop" && stop != "toolUse" && stop != "length" {
+	if !sol.SuccessfulRequest(stop) {
 		return runProgress{}, false
 	}
 	beforeL2, beforeL3 := m.l2Bytes/4, m.l3Bytes/4
@@ -99,10 +100,14 @@ func (m *savingsMeter) finishRequest(stop string) (runProgress, bool) {
 	}
 	// Cumulative byte totals preserve rounding and tolerate a missed write.
 	m.seq++
-	return runProgress{
+	progress := runProgress{
 		RunID: m.runID, StartedAt: m.started.UnixMilli(), Seq: m.seq,
 		L2Saved: m.l2Bytes / 4, L3Saved: m.l3Bytes / 4,
-	}, true
+	}
+	if m.projection.NewSavedTokens > 0 {
+		progress.recordRebuild(m.projection, usage)
+	}
+	return progress, true
 }
 
 type runProgress struct {
@@ -111,6 +116,43 @@ type runProgress struct {
 	Seq       int   `json:"seq"`
 	L2Saved   int   `json:"l2Saved"`
 	L3Saved   int   `json:"l3Saved"`
+	// Only the request that first shortens these results carries a prediction.
+	// Omit unavailable observations so a measured zero stays distinguishable.
+	NewSavedTokens int    `json:"newSavedTokens,omitempty"`
+	RebuildTokens  *int   `json:"rebuildTokens,omitempty"`
+	CacheRead      *int64 `json:"cacheRead,omitempty"`
+	MissedTokens   *int64 `json:"missedTokens,omitempty"`
+	BreakEvenReads *int   `json:"breakEvenReads,omitempty"`
+}
+
+func (p *runProgress) recordRebuild(projection sol.Projection, usage map[string]any) {
+	p.NewSavedTokens = projection.NewSavedTokens
+	p.RebuildTokens = new(projection.RebuildTokens)
+	in, read, write := number(usage["input"]), number(usage["cacheRead"]), number(usage["cacheWrite"])
+	if in == nil || read == nil || write == nil || *in < 0 || *read < 0 || *write < 0 {
+		return
+	}
+	prompt := *in + *read + *write
+	if prompt <= 0 {
+		return
+	}
+	p.CacheRead = read
+	// Match PiG's detectMiss. New input beyond the previous prompt cannot miss.
+	if projection.PreviousPromptTokens <= 0 || (!projection.PreviousReportedCache && *read+*write == 0) {
+		return
+	}
+	const cacheNoiseFloorTokens = 1024
+	missed := min(int64(projection.PreviousPromptTokens), prompt) - *read
+	if missed <= cacheNoiseFloorTokens {
+		missed = 0
+	}
+	p.MissedTokens = &missed
+	// Compare to later reuse at the same rates the planner used. This is
+	// a threshold in equivalent full reads, not an assertion of savings.
+	reads := math.Ceil(float64(missed) * projection.RebuildPremium / float64(p.NewSavedTokens))
+	if reads >= 0 && reads < math.MaxInt {
+		p.BreakEvenReads = new(int(reads))
+	}
 }
 
 // Stored as a private session entry. No message content or cumulative timer

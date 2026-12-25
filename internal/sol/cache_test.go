@@ -47,21 +47,21 @@ func TestBestSuffixWritePremium(t *testing.T) {
 			cachedEnd: 2600, seen: 1, budget: cacheBudget{rebuild: rebuild},
 		}
 	}
-	if plan(9).bestSuffix() != 0 {
+	if best, _ := plan(9).bestSuffix(); best != 0 {
 		t.Fatal("input-rate rebuild should pay off")
 	}
-	if plan(19).bestSuffix() != 1 {
+	if best, _ := plan(19).bestSuffix(); best != 1 {
 		t.Fatal("write premium must protect the prefix")
 	}
 	expired := plan(19)
 	expired.budget.ttl, expired.touched, expired.last = shortCacheTTL, 1, 1+shortCacheTTL+ttlMargin+1
-	if expired.bestSuffix() != 0 {
+	if best, _ := expired.bestSuffix(); best != 0 {
 		t.Fatal("an expired prefix is rebuilt anyway")
 	}
 	expiredAtCeiling := plan(19)
 	expiredAtCeiling.budget.window, expiredAtCeiling.budget.used = 200000, 180000
 	expiredAtCeiling.budget.ttl, expiredAtCeiling.touched, expiredAtCeiling.last = shortCacheTTL, 1, 1+shortCacheTTL+ttlMargin+1
-	if expiredAtCeiling.bestSuffix() != 0 {
+	if best, _ := expiredAtCeiling.bestSuffix(); best != 0 {
 		t.Fatal("an expired prefix at handoff ceiling must still allow free rewrite")
 	}
 }
@@ -123,5 +123,108 @@ func TestExpiredPrefixAllowsFreeRewrite(t *testing.T) {
 				t.Fatalf("replay changed the cut: %+v", got)
 			}
 		})
+	}
+}
+
+// Anonymous aggregates from a session replay. Keep the original decisions
+// fixed so the observations and both estimates describe the same edits.
+// The reported misses are PiG's prompt-overlap metric, not a provider bill.
+func TestRebuildReplay(t *testing.T) {
+	var oldError, newError int
+	for _, r := range []struct {
+		seen, age, anchor, prompt int
+		spanBytes, savedBytes     int
+		oldTokens, missedTokens   int
+		keep                      bool
+	}{
+		{6, 3, 7532, 11058, 12873, 8303, 1063, 2012, true},
+		{19, 4, 15744, 20370, 17304, 10970, 1553, 3237, true},
+		{32, 17, 15744, 59667, 171436, 129501, 9955, 13292, true},
+		{35, 2, 29033, 30570, 5590, 3108, 499, 1120, true},
+		{71, 33, 32336, 75280, 181098, 85732, 23708, 51971, true},
+		{76, 2, 63625, 70335, 26395, 3331, 1676, 6713, false},
+		{79, 2, 73466, 77077, 14150, 2863, 1725, 3560, false},
+		{115, 2, 130367, 132172, 7021, 2993, 815, 1808, true},
+		{119, 2, 140488, 142707, 8619, 2862, 1252, 2222, true},
+	} {
+		plan := cachePlan{
+			seen: r.seen, cachedEnd: r.spanBytes,
+			budget: cacheBudget{prompt: r.prompt, reportsCache: true, rebuild: 24},
+			boundaries: []promptBoundary{
+				{seen: r.seen - r.age, tokens: r.anchor},
+				{seen: r.seen, tokens: r.prompt, offset: r.spanBytes},
+			},
+			pending: []cacheCut{{o: observation{text: strings.Repeat("x", r.savedBytes)}}},
+		}
+		_, guarded := plan.rebuildBytes(0, r.savedBytes)
+		predicted := (guarded + 3) / 4
+		best, cost := plan.bestSuffix()
+		if (best == 0) != r.keep || (r.keep && cost != guarded) {
+			t.Errorf("after %d replies: best=%d, cost=%d, expected keep=%t budget=%d", r.seen, best, cost, r.keep, guarded)
+		}
+		oldError += max(r.oldTokens-r.missedTokens, r.missedTokens-r.oldTokens)
+		newError += max(predicted-r.missedTokens, r.missedTokens-predicted)
+	}
+	t.Logf("total absolute difference vs PiG, original %d tokens, guarded %d tokens", oldError, newError)
+	if newError >= oldError {
+		t.Errorf("rebuild budget has not improved on the byte estimate")
+	}
+}
+
+func TestRebuildReserveProtectsDeepEdits(t *testing.T) {
+	// The same 8k reduction readily pays for a 2k suffix. If the 60k
+	// prefix is too old to rely on, even 64 reads may not pay for it.
+	c := cachePlan{
+		seen: 70, cachedEnd: 40000,
+		budget:     cacheBudget{prompt: 70000, reportsCache: true, rebuild: 24},
+		boundaries: []promptBoundary{{seen: 54, tokens: 60000}, {offset: 40000, seen: 70, tokens: 70000}},
+		pending:    []cacheCut{{o: observation{offset: 100, text: strings.Repeat("x", 32100)}, short: strings.Repeat("s", 100)}},
+	}
+	if best, cost := c.bestSuffix(); best != 0 || cost != 8000 {
+		t.Fatalf("recent read should pay only for the suffix: %d, %d", best, cost)
+	}
+	c.boundaries[0].seen = 46
+	if base, guarded := c.rebuildBytes(100, 32000); base != 8000 || guarded != 128000 {
+		t.Fatalf("expected half the prefix reserved, got %d and %d bytes", base, guarded)
+	}
+	c.boundaries[0].seen = 38
+	if best, _ := c.bestSuffix(); best != 1 {
+		t.Fatal("deep rewrite ignored the prefix reserve")
+	}
+	c.budget.ttl, c.touched, c.last = shortCacheTTL, 1, 2+shortCacheTTL+ttlMargin
+	if best, cost := c.bestSuffix(); best != 0 || cost != 0 {
+		t.Fatalf("expired prefix should be free to rebuild: %d, %d", best, cost)
+	}
+}
+
+func TestRebuildTracksOnlyIntactBoundaries(t *testing.T) {
+	var c cachePlan
+	key := modelKey{"provider", "model"}
+	c.recordPrompt(100, 0, key, cacheBudget{prompt: 1000, reportsCache: true})
+	c.recordPrompt(2000, 0, key, cacheBudget{prompt: 1500, reportsCache: true})
+	c.recordPrompt(4000, 0, key, cacheBudget{prompt: 2000, reportsCache: true})
+	c.pending = []cacheCut{{
+		o:     observation{offset: 300, text: strings.Repeat("x", 1300), message: message{}},
+		short: "receipt", ready: 1,
+	}}
+	c.seen = 2
+	var stats Projection
+	c.apply(&Archive{}, &stats)
+	if stats.SavedBytes == 0 || len(c.boundaries) != 1 {
+		t.Fatalf("rewrite left stale prompt boundaries: %+v", c.boundaries)
+	}
+	// The old reduction lies after the surviving boundary and must not be
+	// charged again. A new edit at 2500 cannot reuse the old 2000 boundary.
+	c.recordPrompt(6100+stats.SavedBytes, stats.SavedBytes, key, cacheBudget{prompt: 2500, reportsCache: true})
+	if base, _ := c.rebuildBytes(2500, 1000); base != 5000 {
+		t.Fatalf("expected 6000 projected bytes less 1000 newly saved, got %d", base)
+	}
+	c.recordPrompt(9000, stats.SavedBytes, modelKey{"other", "model"}, cacheBudget{prompt: 500, reportsCache: true})
+	if base, risk := c.rebuildBytes(2500, 1000); base != 5500 || risk != base {
+		t.Fatal("must use the byte estimate across model boundaries")
+	}
+	c.recordPrompt(20000, stats.SavedBytes, modelKey{"other", "model"}, cacheBudget{prompt: 600, reportsCache: true})
+	if _, risk := c.rebuildBytes(9100, 1000); risk > 600*4 {
+		t.Fatal("rebuild exceeded the entire low-density prompt")
 	}
 }
