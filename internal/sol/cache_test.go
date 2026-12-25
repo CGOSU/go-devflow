@@ -228,3 +228,71 @@ func TestRebuildTracksOnlyIntactBoundaries(t *testing.T) {
 		t.Fatal("rebuild exceeded the entire low-density prompt")
 	}
 }
+
+func TestPlanningPreviewPayback(t *testing.T) {
+	c := cachePlan{
+		scope: readScope{architect: true, started: 20}, seen: 32, cachedEnd: 2000,
+		budget:  cacheBudget{reportsCache: true, rebuild: 12},
+		pending: []cacheCut{{ready: 30, o: observation{text: strings.Repeat("x", 1000)}}},
+	}
+	// The standalone preview needs 12 reads. Only four are expected
+	// before handoff, so keep the option to share the next rebuild.
+	if best, _ := c.bestSuffix(); best != 1 {
+		t.Fatal("premature L2 rewrite during planning")
+	}
+	c.cachedEnd = 1100
+	if best, _ := c.bestSuffix(); best != 0 {
+		t.Fatal("fast payback should still allow a separate preview")
+	}
+	c.cachedEnd = 2000
+	c.seen = 36
+	if best, _ := c.bestSuffix(); best != 0 {
+		t.Fatal("long planning session starved an eligible preview")
+	}
+}
+
+func TestOlderReadsMustCoverAdditionalReserve(t *testing.T) {
+	c := cachePlan{
+		seen: 64, cachedEnd: 14000,
+		budget: cacheBudget{reportsCache: true, prompt: 13500, rebuild: 24},
+		boundaries: []promptBoundary{
+			{seen: 44, tokens: 10000},
+			{seen: 60, tokens: 11000, offset: 4000},
+			{seen: 64, tokens: 13500, offset: 14000},
+		},
+		pending: []cacheCut{
+			{o: observation{text: strings.Repeat("a", 2500), offset: 100}},
+			{o: observation{text: strings.Repeat("b", 8000), offset: 4100}},
+		},
+	}
+	// Both together pay for the entire rebuild, but the older 2500 bytes
+	// alone cannot justify risking another quarter of the old prefix.
+	if best, cost := c.bestSuffix(); best != 1 || cost != 2000 {
+		t.Fatalf("expected only the recent read, got %d at %d bytes", best, cost)
+	}
+	c.boundaries[0].seen = 48
+	if best, cost := c.bestSuffix(); best != 0 || cost != 3500 {
+		t.Fatalf("a recoverable prefix should allow both reads: %d, %d", best, cost)
+	}
+}
+
+func TestWorkflowHorizonRespectsWindowAndTaskEnd(t *testing.T) {
+	c := cachePlan{seen: 80, scope: readScope{taskID: "A", started: 80}}
+	c.flow.close(message{"action": "plan", "tasks": []any{message{"id": "A"}}}, "", 0)
+	if got := c.horizon(); got != 16 {
+		t.Fatalf("expected a single task, got %g", got)
+	}
+	c.seen += 20
+	if got := c.horizon(); got != 1 {
+		t.Fatalf("overrunning the final task should protect the prefix, got %g", got)
+	}
+	c.flow.close(message{"action": "plan", "tasks": []any{message{"id": "A"}, message{}, message{}, message{}, message{}}}, "", 0)
+	c.scope.started = c.seen
+	if got := c.horizon(); got != 64 {
+		t.Fatalf("a long queue exceeded the horizon limit: %g", got)
+	}
+	c.budget.window, c.budget.used = 100000, 84900
+	if got := c.horizon(); got != 1 {
+		t.Fatalf("queue must not override window pressure, got %g", got)
+	}
+}

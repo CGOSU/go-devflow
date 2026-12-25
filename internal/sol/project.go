@@ -63,9 +63,36 @@ func (p *Projection) shorten(o observation, short string, preview bool) bool {
 // stay in full unless we see the matching successful plan or completion.
 // This is rebuilt from the visible branch, never from another task's state.
 type readScope struct {
-	dispatch  string
+	taskID    string
 	architect bool
+	started   int
 	reads     []observation
+}
+
+// A checkpoint continuation prepends a line to the usual dispatch header.
+// Descriptions can quote other tasks, so never search the body for an ID.
+func (s readScope) dispatch(content string, seen int) readScope {
+	header, body, _ := strings.Cut(content, "\n")
+	continuation, resume := strings.CutPrefix(header, "【继续执行 ")
+	if resume {
+		header, _, _ = strings.Cut(body, "\n")
+	}
+	header, ok := strings.CutPrefix(header, "[DevFlow 任务派发 · ")
+	const marker = " · 角色 "
+	i := strings.LastIndex(header, marker)
+	if !ok || i <= 0 || !strings.HasSuffix(header, "]") {
+		return readScope{}
+	}
+	id := header[:i]
+	if resume {
+		if !strings.HasPrefix(continuation, id+"】沿用第 ") {
+			return readScope{}
+		}
+		if id == s.taskID {
+			return s // Same attempt, including its earlier reads and elapsed replies.
+		}
+	}
+	return readScope{taskID: id, started: seen}
 }
 
 func (s *readScope) closes(args map[string]any, text string) bool {
@@ -77,8 +104,8 @@ func (s *readScope) closes(args map[string]any, text string) bool {
 	case "complete":
 		summary, _ := args["completionSummary"].(string)
 		id, _ := args["taskId"].(string)
-		return s.dispatch != "" && strings.TrimSpace(summary) != "" &&
-			(id == "" || strings.Contains(s.dispatch, "[DevFlow 任务派发 · "+id+" · 角色 ")) &&
+		return s.taskID != "" && strings.TrimSpace(summary) != "" &&
+			(id == "" || s.taskID == id) &&
 			(strings.HasPrefix(text, "当前任务已完成") || strings.HasPrefix(text, "工作流全部任务已完成"))
 	}
 	return false
@@ -102,7 +129,6 @@ func singleText(m map[string]any) string {
 // preview, so calling this hook twice without a reply cannot advance it.
 func (a *Archive) Project(messages []any) Projection {
 	var stats Projection
-	var scope readScope
 	var plan cachePlan
 	models := a.policies()
 	calls := make(map[string]map[string]any)
@@ -158,10 +184,10 @@ func (a *Archive) Project(messages []any) Projection {
 			case "devflow.task":
 				plan.waiting = false
 				dispatch, _ := m["content"].(string)
-				scope = readScope{dispatch: dispatch}
+				plan.scope = plan.scope.dispatch(dispatch, plan.seen)
 			case "devflow.replan":
 				plan.waiting = false
-				scope = readScope{architect: true}
+				plan.scope = readScope{architect: true, started: plan.seen}
 			}
 		case "toolResult":
 			id, _ := m["toolCallId"].(string)
@@ -181,15 +207,16 @@ func (a *Archive) Project(messages []any) Projection {
 				plan.waiting = false
 				// A running task may re-confirm its assigned role after recovery.
 				// The next dispatch, not this confirmation, starts a new attempt.
-				if architect := args["role"] == "architect"; scope.architect != architect {
-					scope = readScope{architect: architect}
+				if architect := args["role"] == "architect"; plan.scope.architect != architect {
+					plan.scope = readScope{architect: architect, started: plan.seen}
 				}
 			case "task_workflow":
-				if scope.closes(args, text) {
-					plan.closeReads(scope.reads)
-					scope = readScope{}
+				if plan.scope.closes(args, text) {
+					plan.flow.close(args, plan.scope.taskID, plan.seen-plan.scope.started)
+					plan.closeReads(plan.scope.reads)
+					plan.scope = readScope{}
 				} else if args["action"] == "block" {
-					scope = readScope{}
+					plan.scope = readScope{}
 				}
 			case "read", "ls", "grep", "find", "bash":
 				o := observation{message: m, offset: pos, id: id, tool: tool, text: text}
@@ -199,8 +226,8 @@ func (a *Archive) Project(messages []any) Projection {
 						continue // Do not re-archive a preview as if it were the original.
 					}
 					plan.pending = append(plan.pending, cacheCut{o, receipt(o, item, true), plan.seen + previewSends})
-				} else if tool != "bash" && (scope.dispatch != "" || scope.architect) && len(text) >= HistoryThreshold {
-					scope.reads = append(scope.reads, o)
+				} else if tool != "bash" && (plan.scope.taskID != "" || plan.scope.architect) && len(text) >= HistoryThreshold {
+					plan.scope.reads = append(plan.scope.reads, o)
 				}
 			}
 		}

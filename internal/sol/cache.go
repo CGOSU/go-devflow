@@ -178,6 +178,8 @@ type promptBoundary struct {
 }
 
 type cachePlan struct {
+	scope                   readScope
+	flow                    workflowHorizon
 	model                   modelKey
 	boundaries              []promptBoundary
 	previousPrompt          int
@@ -242,6 +244,9 @@ func (c *cachePlan) rebuildBytes(offset, saved int) (base, guarded int) {
 
 func (c *cachePlan) horizon() float64 {
 	life := min(maxFutureReads, max(minFutureReads, float64(c.seen)))
+	if remaining, ok := c.flow.estimate(c.scope.taskID, c.seen-c.scope.started); ok {
+		life = min(maxFutureReads, max(1, remaining))
+	}
 	if c.budget.window <= 0 || c.budget.used <= 0 {
 		return life
 	}
@@ -299,27 +304,48 @@ func (c *cachePlan) closeReads(reads []observation) {
 // An expired prefix is rebuilt anyway, so every ready cut is free.
 func (c *cachePlan) bestSuffix() (int, int) {
 	horizon := c.horizon()
+	// While planning, a handoff may soon rebuild the same range for L3.
+	// Only do a separate L2 rewrite if it can pay back before then. Release
+	// this limit after one short chat even if planning never completes.
+	previewHorizon := horizon
+	left := minFutureReads - float64(c.seen-c.scope.started)
+	if c.scope.architect && c.budget.reportsCache && left > 0 {
+		previewHorizon = min(horizon, left)
+	}
 	unit := c.budget.rebuild
 	expired := c.expired()
 	best, costBytes := len(c.pending), 0
-	benefit := 0.0
-	saved := 0
+	benefit, guardedBenefit := 0.0, 0.0
+	saved, reads, bestReads := 0, 0, 0
 	for i := len(c.pending) - 1; i >= 0; i-- {
 		cut := c.pending[i]
 		if cut.ready > c.seen {
 			continue
 		}
 		saved += len(cut.o.text) - len(cut.short)
+		if cut.ready == 0 {
+			reads++
+		}
 		var base, guarded int
 		if !expired {
 			base, guarded = c.rebuildBytes(cut.o.offset, saved)
 		}
 		// Reject plans that cannot cover the reserve. Rank survivors by normal
 		// cost so a large reserve cannot make even earlier edits look free.
-		reads := horizon * float64(saved)
-		gain := reads - float64(base)*unit
-		if reads > float64(guarded)*unit && gain > benefit {
+		life := horizon
+		if reads == 0 {
+			life = previewHorizon
+		}
+		gain := life*float64(saved) - float64(base)*unit
+		guardedGain := life*float64(saved) - float64(guarded)*unit
+		// Extending a profitable recent L3 group to older reads must
+		// also pay for the additional prefix at risk.
+		if bestReads > 0 && reads > bestReads && guardedGain <= guardedBenefit {
+			continue
+		}
+		if guardedGain > 0 && gain > benefit {
 			best, benefit, costBytes = i, gain, guarded
+			bestReads, guardedBenefit = reads, guardedGain
 		}
 	}
 	return best, costBytes

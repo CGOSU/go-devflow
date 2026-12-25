@@ -198,7 +198,7 @@ func TestProjectReadScope(t *testing.T) {
 	text := strings.Repeat("an observation\n", 200)
 	plan := exchange("plan", "task_workflow", "已保存架构规划。", message{"action": "plan"})
 	role := exchange("role", "switch_role", "已确认职责", message{"role": "architect"})
-	dispatch := message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]\n约束"}
+	dispatch := message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]\n约束提及 [DevFlow 任务派发 · T2 · 角色 文档提交]"}
 	done := exchange("done", "task_workflow", "当前任务已完成。", message{"action": "complete", "taskId": "T1", "completionSummary": "已验证"})
 	next := []any{message{"role": "assistant", "stopReason": "stop"}, message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T2 · 角色 文档提交]"}}
 	for _, tc := range []struct {
@@ -305,5 +305,56 @@ func TestRebuildForecastOnlyForFirstPaidRequest(t *testing.T) {
 		if again.SavedBytes != first.SavedBytes || again.NewSavedTokens != 0 || again.RebuildTokens != 0 {
 			t.Errorf("%s counted a previous cut twice: %+v", stop, again)
 		}
+	}
+}
+
+func TestPlanningPreviewSharesReadHandoff(t *testing.T) {
+	var a Archive
+	preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+	history := exchange("role", "switch_role", "已确认职责", message{"role": "architect"})
+	for range 9 {
+		history = append(history, message{"role": "assistant", "stopReason": "stop"})
+	}
+	history = append(history, exchange("preview", "read", preview, nil)...)
+	history = append(history, exchange("gap", "bash", strings.Repeat("-", 1300), nil)...)
+	read := exchange("evidence", "read", strings.Repeat("y", 3500), nil)
+	read[0].(message)["usage"] = message{"cacheRead": 5000}
+	history = append(history, read...)
+	if got := projectCopy(&a, history); got != (Projection{}) {
+		t.Fatalf("standalone preview cannot pay for itself before handoff: %+v", got)
+	}
+	plan := message{"action": "plan", "tasks": []any{message{}, message{}, message{}}}
+	history = append(history, exchange("plan", "task_workflow", "已保存架构规划。", plan)...)
+	if got := projectCopy(&a, history); got != (Projection{}) {
+		t.Fatalf("rewrote the final planner prompt: %+v", got)
+	}
+	history = append(history, message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]"})
+	got := projectCopy(&a, history)
+	if got.Previews != 1 || got.Reads != 1 || got.NewSavedTokens != got.SavedBytes/4 || got.RebuildTokens == 0 {
+		t.Fatalf("expected a single joint rewrite: %+v", got)
+	}
+	history = append(history, message{"role": "assistant", "stopReason": "stop"})
+	if next := projectCopy(&a, history); next.SavedBytes != got.SavedBytes || next.NewSavedTokens != 0 {
+		t.Fatalf("handoff charged twice: %+v", next)
+	}
+}
+
+func TestCheckpointDispatchKeepsCurrentAttempt(t *testing.T) {
+	const header = "[DevFlow 任务派发 · T1 · 角色 开发测试]"
+	const resume = "【继续执行 T1】沿用第 1 次尝试。\n" + header
+	scope := readScope{}.dispatch(header, 5)
+	scope.reads = []observation{{id: "original"}}
+	continued := scope.dispatch(resume, 10)
+	if continued.taskID != "T1" || continued.started != 5 || len(continued.reads) != 1 {
+		t.Fatalf("lost the active attempt on continuation: %+v", continued)
+	}
+	if fresh := (readScope{}).dispatch(resume, 10); fresh.taskID != "T1" || fresh.started != 10 {
+		t.Fatalf("failed to recover a transferred checkpoint: %+v", fresh)
+	}
+	if retry := scope.dispatch(header, 10); retry.started != 10 || len(retry.reads) > 0 {
+		t.Fatalf("retry reused the previous attempt: %+v", retry)
+	}
+	if invalid := scope.dispatch("【继续执行 T2】沿用第 1 次尝试。\n"+header, 10); invalid.taskID != "" {
+		t.Fatal("inconsistent checkpoint should never release reads")
 	}
 }
