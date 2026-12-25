@@ -287,7 +287,8 @@ func (m *savingsMeter) detail(enabled bool) string {
 		if !enabled {
 			return "省 Token（首轮预览）：已关闭（可在 .devflow.json 设置 observationPack: true 开启）"
 		}
-		return "省 Token（首轮预览）：已开启（阈值 6 KiB / 架构师 8 KiB，本会话尚未触发）"
+		return fmt.Sprintf("省 Token（首轮预览）：已开启（read %d KiB，其他工具 %d KiB / 架构师 %d KiB，本会话尚未触发）",
+			sol.ReadPreviewThreshold>>10, sol.PreviewThreshold>>10, sol.PreviewLimit>>10)
 	}
 	saved := orig - prev
 	pct := 100 * float64(saved) / float64(orig)

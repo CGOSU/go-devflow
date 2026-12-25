@@ -19,15 +19,20 @@ func exchange(id, tool, text string, args message) []any {
 	}
 }
 
+func mustReadPreview(t *testing.T, a *Archive, sample string) string {
+	t.Helper()
+	preview, _, _, ok := a.Store("read", strings.Repeat(sample, ReadPreviewThreshold/len(sample)+1), false)
+	if !ok {
+		t.Fatal("missing read preview")
+	}
+	return preview
+}
+
 func TestPreviewCacheBatches(t *testing.T) {
 	var a Archive
 	var previews []string
 	for i := 0; i < 15; i++ {
-		text, _, _, ok := a.Store("read", strings.Repeat("中文一行\n", 700), false)
-		if !ok {
-			t.Fatal("missing preview")
-		}
-		previews = append(previews, text)
+		previews = append(previews, mustReadPreview(t, &a, "中文一行\n"))
 	}
 	var previous []string
 	cuts, packed := 0, 0
@@ -90,7 +95,7 @@ func TestPreviewRebuildCost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var a Archive
 			a.RememberModel("p", "test", 10000, 8, .4, 0)
-			preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+			preview := mustReadPreview(t, &a, "x")
 			first := exchange("big", "read", preview, nil)
 			history := append(first, exchange("suffix", "bash", strings.Repeat("x", tc.suffix), nil)...)
 			last := exchange("new", "bash", strings.Repeat("new", 4000), nil)
@@ -122,12 +127,12 @@ func TestHandoffCombinesCutsWithoutExtendingTheInvalidatedPrefix(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var a Archive
-			preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+			preview := mustReadPreview(t, &a, "x")
 			history := exchange("old", "read", preview, nil)
 			history = append(history, exchange("old-cost", "bash", strings.Repeat("x", 10000), nil)...)
 			history = append(history, message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]"})
 			history = append(history, exchange("evidence", "read", strings.Repeat("x", 3500), nil)...)
-			next, _, _, _ := a.Store("read", strings.Repeat("y", 9000), false)
+			next := mustReadPreview(t, &a, "y")
 			history = append(history, exchange("recent", "read", next, nil)...)
 			history = append(history, exchange("cost", "bash", strings.Repeat("x", tc.suffix), nil)...)
 			history = append(history, exchange("done", "task_workflow", "工作流全部任务已完成！", message{"action": "complete", "taskId": "T1", "completionSummary": "已验证"})...)
@@ -268,7 +273,7 @@ func TestProjectionPreservesUnverifiedResults(t *testing.T) {
 // preceding prompt boundary, including the other (unchanged) tool results.
 func TestPreviewProtectsSharedPrompt(t *testing.T) {
 	var a Archive
-	preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+	preview := mustReadPreview(t, &a, "x")
 	batch := exchange("big", "read", preview, nil)
 	sibling := exchange("sibling", "read", strings.Repeat("a", 16000), nil)
 	batch[0].(message)["content"] = append(sibling[0].(message)["content"].([]any), batch[0].(message)["content"].([]any)...)
@@ -285,7 +290,7 @@ func TestPreviewProtectsSharedPrompt(t *testing.T) {
 
 func TestRebuildForecastOnlyForFirstPaidRequest(t *testing.T) {
 	var a Archive
-	preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+	preview := mustReadPreview(t, &a, "x")
 	history := exchange("big", "read", preview, nil)
 	history = append(history, exchange("one", "bash", "ok", nil)...)
 	history = append(history, exchange("two", "bash", "ok", nil)...)
@@ -310,7 +315,7 @@ func TestRebuildForecastOnlyForFirstPaidRequest(t *testing.T) {
 
 func TestPlanningPreviewSharesReadHandoff(t *testing.T) {
 	var a Archive
-	preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+	preview := mustReadPreview(t, &a, "x")
 	history := exchange("role", "switch_role", "已确认职责", message{"role": "architect"})
 	for range 9 {
 		history = append(history, message{"role": "assistant", "stopReason": "stop"})

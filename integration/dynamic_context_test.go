@@ -236,7 +236,7 @@ func TestCompletedTaskProjectsReadOnDispatch(t *testing.T) {
 func testCompletedTaskProjectsRead(t *testing.T, persist bool) {
 	dir := t.TempDir()
 	const marker = "READ_MIDDLE_1987"
-	half := strings.Repeat("task evidence\n", 160)
+	half := strings.Repeat("task evidence\n", 320)
 	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte(half+marker+"\n"+half), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -270,6 +270,9 @@ func testCompletedTaskProjectsRead(t *testing.T, persist bool) {
 			noteBytes = len(receipt(req, "note"))
 			if !strings.Contains(receipt(req, "note"), marker) {
 				t.Error("T1 completion invalidated the cached read before T2 dispatch")
+			}
+			if got := receipt(req, "finish1"); !strings.Contains(got, "待派发 · 1/2") || !strings.Contains(got, "T2") || strings.Contains(got, "NOTE_CONFIRMED") {
+				t.Errorf("expected compact completion receipt: %s", got)
 			}
 			return sseReply{Text: "ready"}
 		case 7:

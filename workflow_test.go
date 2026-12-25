@@ -11,6 +11,46 @@ import (
 	sdk "github.com/Pi-in-Go/PiG/extensions/sdk"
 )
 
+func TestWorkflowResultSkipsRepeatedPlan(t *testing.T) {
+	wf, err := workflow.NewPlan("session", "保留目标", []string{"保留约束"}, []workflow.StepInput{
+		{ID: "docs", Role: string(roles.Docs), Task: "文档", DependsOn: []string{"code"}},
+		{ID: "code", Role: string(roles.Developer), Task: strings.Repeat("长任务", 1200)},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := workflowResult("已应用重规划。", wf); !strings.Contains(got, wf.Display()) || strings.Contains(got, waitForDispatch) {
+		t.Fatal("review needs the full plan without automatic dispatch")
+	}
+	if err := wf.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	check := func(prefix, progress, next string) {
+		t.Helper()
+		got := workflowResult(prefix, wf)
+		if !strings.HasPrefix(got, prefix) || !strings.Contains(got, wf.WorkflowID) || !strings.Contains(got, progress) || len(got) > 512 {
+			t.Fatalf("unexpected %d-byte receipt for %s", len(got), progress)
+		}
+		if strings.Contains(got, waitForDispatch) != (next != "") || !strings.Contains(got, next) {
+			t.Fatalf("wrong dispatch guidance: %s", got)
+		}
+	}
+	check("已保存架构规划。", "待派发 · 0/2", "code")
+	wf.StartNext()
+	if _, err := wf.CompleteCurrent("code", "完成摘要", []string{"验证结果"}); err != nil {
+		t.Fatal(err)
+	}
+	check("当前任务已完成。", "待派发 · 1/2", "docs")
+	wf.StartNext()
+	if _, err := wf.CompleteCurrent("docs", "文档完成", nil); err != nil {
+		t.Fatal(err)
+	}
+	check("工作流全部任务已完成！", "已完成 · 2/2", "")
+	if !strings.Contains(wf.Display(), "完成摘要") || !slices.Contains(wf.Tasks[1].Verification, "验证结果") {
+		t.Fatal("receipt changed the saved workflow")
+	}
+}
+
 func TestStatusProgressLabelOnlyShowsActiveWorkflow(t *testing.T) {
 	c := &controller{}
 	check := func(want string) {

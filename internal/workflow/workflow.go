@@ -616,11 +616,15 @@ func (s *State) ProgressLabel(separator string) string {
 	return fmt.Sprintf("%s%s%d/%d", s.PhaseLabel(), separator, position, total)
 }
 
+func (s *State) Headline() string {
+	return fmt.Sprintf("工作流 %s · %s", s.WorkflowID, s.ProgressLabel(" · "))
+}
+
 func (s *State) Display() string {
 	if s == nil {
 		return "暂无活动工作流"
 	}
-	lines := []string{fmt.Sprintf("工作流 %s · %s", s.WorkflowID, s.ProgressLabel(" · "))}
+	lines := []string{s.Headline()}
 	if s.Summary != "" {
 		lines = append(lines, "目标："+s.Summary)
 	}

@@ -3,6 +3,7 @@ package devflow
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"devflow/internal/policy"
 	"devflow/internal/sol"
@@ -53,7 +54,7 @@ func (c *controller) obsTool() sdk.ToolDefinition {
 		Name:          policy.ToolObs,
 		Label:         "回查归档",
 		ExecutionMode: "parallel",
-		Description:   "只读回查当前会话中被 DevFlow 精简的工具原文。action 可选 list、search、recall。",
+		Description:   fmt.Sprintf("只读回查当前会话中被 DevFlow 精简的工具原文。action 可选 list、search、recall。recall 每页最多 %d KiB，按 nextOffset 续读。", sol.RecallPageSize>>10),
 		Parameters: sdk.Schema{
 			"type": "object",
 			"properties": map[string]any{

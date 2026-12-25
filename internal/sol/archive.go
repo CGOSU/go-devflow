@@ -103,7 +103,8 @@ func loadItem(root *os.Root, name string, entry os.FileInfo, limit int) (Item, b
 		return Item{}, false
 	}
 	item := Item{ID: id, Tool: tool, Bytes: len(text), text: text}
-	if strings.HasPrefix(key, "preview-") && EligibleSize(len(text), false) {
+	// Earlier sessions also archived read results just above 6 KiB.
+	if strings.HasPrefix(key, "preview-") && len(text) > PreviewThreshold {
 		item.preview = PreviewText(text, id, tool)
 	} else if tool == "bash" || !strings.HasPrefix(key, "history-") {
 		return Item{}, false

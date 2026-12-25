@@ -65,8 +65,13 @@ func workflowBlockReason(wf *workflow.State, role roles.Role, recovery bool, too
 }
 
 func workflowResult(message string, wf *workflow.State) string {
-	if wf.Status == workflow.StatusRunning && wf.CurrentTaskID == "" {
-		message += waitForDispatch
+	// Keep the success prefix used by L3. The call already carries the plan
+	// or completion evidence, and status still returns the full queue.
+	if next := wf.NextReadyTask(); next != nil {
+		return fmt.Sprintf("%s%s\n%s · 下一项 %s（%s）", message, waitForDispatch, wf.Headline(), next.ID, next.Role)
+	}
+	if wf.Status == workflow.StatusCompleted {
+		return message + "\n" + wf.Headline()
 	}
 	return message + "\n" + wf.Display()
 }
@@ -254,13 +259,13 @@ func (c *controller) executeWorkflowTool(ctx sdk.Context, raw map[string]any) (a
 		c.loops.Reset()
 		c.recordTrace(trace.Event{Event: "workflow.task_completed", Role: string(role), TaskID: cur.ID, Status: wf.Status})
 		if allDone {
-			return "工作流全部任务已完成！\n" + wf.Display(), nil
+			return workflowResult("工作流全部任务已完成！", wf), nil
 		}
 		if wf.Status == workflow.StatusReplanning {
 			return "当前任务已完成，本轮结束后将切换架构师处理待定重规划。\n" + wf.Display(), nil
 		}
 		c.prepareAutoHandoff(wf, nil)
-		return workflowResult("当前任务已完成。", wf), nil
+		return workflowResult(fmt.Sprintf("当前任务已完成（%s）。", cur.ID), wf), nil
 
 	case "block":
 		if wf == nil {

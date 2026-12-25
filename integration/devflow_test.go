@@ -509,14 +509,14 @@ func TestWorkflowRequiresDispatchAndUserCancellation(t *testing.T) {
 
 func TestFirstPassPreviewAndObsRecall(t *testing.T) {
 	dir := t.TempDir()
-	big := strings.Repeat("normal log line\n", 300) +
+	big := strings.Repeat("normal log line\n", 400) +
 		"CRITICAL_MARKER_7788: found here\n" +
-		strings.Repeat("tail log line\n", 300)
+		strings.Repeat("tail log line\n", 400)
 	if err := os.WriteFile(filepath.Join(dir, "big.log"), []byte(big), 0600); err != nil {
 		t.Fatal(err)
 	}
 
-	var previewSeen, recallSeen string
+	var previewSeen, searchSeen, recallSeen string
 	var archiveID string
 	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
 		switch step {
@@ -531,8 +531,11 @@ func TestFirstPassPreviewAndObsRecall(t *testing.T) {
 			}
 			return tc("o3", "devflow_obs", fmt.Sprintf(`{"action":"search","id":%q,"query":"CRITICAL_MARKER_7788"}`, archiveID))
 		case 4:
+			searchSeen = lastToolResultText(req)
+			return tc("o4", "devflow_obs", fmt.Sprintf(`{"action":"recall","id":%q}`, archiveID))
+		case 5:
 			recallSeen = lastToolResultText(req)
-			return sseReply{Text: "preview and search verified"}
+			return sseReply{Text: "preview, search and recall verified"}
 		default:
 			return sseReply{Text: "done"}
 		}
@@ -544,8 +547,15 @@ func TestFirstPassPreviewAndObsRecall(t *testing.T) {
 	if !strings.Contains(previewSeen, "DevFlow 已精简") || !strings.Contains(previewSeen, "省≈") || !strings.Contains(previewSeen, "tok (-") || archiveID == "" {
 		t.Fatalf("expected first-pass preview with savings & df_ id, got: %s", previewSeen)
 	}
-	if !strings.Contains(recallSeen, "CRITICAL_MARKER_7788") {
-		t.Fatalf("expected devflow_obs search to find marker, got: %s", recallSeen)
+	if !strings.Contains(searchSeen, "CRITICAL_MARKER_7788") {
+		t.Fatalf("expected devflow_obs search to find marker, got: %s", searchSeen)
+	}
+	var page struct {
+		Text string
+		EOF  bool
+	}
+	if err := json.Unmarshal([]byte(recallSeen), &page); err != nil || !page.EOF || !strings.Contains(page.Text, "CRITICAL_MARKER_7788") || len(page.Text) < 10<<10 {
+		t.Fatalf("expected full log in one page, got %d bytes, eof=%v, err=%v", len(page.Text), page.EOF, err)
 	}
 	h.sendCommand("obs_st", "/devflow status", "省 Token（首轮预览）：已精简 1 次")
 }

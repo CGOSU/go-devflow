@@ -105,7 +105,7 @@ func TestExpiredPrefixAllowsFreeRewrite(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var a Archive
 			a.RememberModel("p", "test", 0, 10, 1, 12.5)
-			preview, _, _, _ := a.Store("read", strings.Repeat("x", 9000), false)
+			preview := mustReadPreview(t, &a, "x")
 			history := exchange("big", "read", preview, nil)
 			history = append(history, exchange("suffix", "bash", strings.Repeat("x", 5000), nil)...)
 			last := exchange("new", "bash", strings.Repeat("new", 4000), nil)

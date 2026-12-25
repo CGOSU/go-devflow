@@ -72,11 +72,33 @@ func TestArchiveResumeAndIsolation(t *testing.T) {
 	}
 }
 
+func TestResumeReadBelowNewThreshold(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "observations")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const key = "preview-legacy"
+	body := strings.Repeat("x", 8<<10)
+	id := observationID(key, "read", body)
+	if err := os.WriteFile(filepath.Join(dir, slotName(0)), []byte(id+"\n"+key+"\nread\n"+body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var a Archive
+	a.Open(dir)
+	if _, ok := a.MatchPreview("read", PreviewText(body, id, "read")); !ok {
+		t.Fatal("lost historical preview after threshold change")
+	}
+	got, err := a.Lookup(Query{Action: "recall", ID: id})
+	if err != nil || got.(map[string]any)["text"] != body {
+		t.Fatal("old preview no longer recallable")
+	}
+}
+
 func TestArchiveDamageAndUnavailableStorage(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "observations")
 	var a Archive
 	a.Open(dir)
-	body := strings.Repeat("a", 8192)
+	body := strings.Repeat("a", 12<<10)
 	preview, bad, _, ok := a.Store("read", body, false)
 	if !ok {
 		t.Fatal("missing preview")
@@ -120,7 +142,7 @@ func TestArchiveRefusesSymlinks(t *testing.T) {
 	dir := filepath.Join(base, "session")
 	var a Archive
 	a.Open(dir)
-	body := strings.Repeat("a", 8192)
+	body := strings.Repeat("a", 12<<10)
 	preview, _, _, ok := a.Store("read", body, false)
 	if !ok {
 		t.Fatal("missing preview")
@@ -164,7 +186,7 @@ func TestStoreHistoryValidationAndCapacity(t *testing.T) {
 	if _, ok := a.StoreHistory("new", "find", text); ok {
 		t.Fatal("historical reads used the space reserved for new previews")
 	}
-	if _, _, _, ok := a.Store("read", strings.Repeat("x", 8192), false); !ok {
+	if _, _, _, ok := a.Store("read", strings.Repeat("x", 12<<10), false); !ok {
 		t.Fatal("new preview could not use reserved space")
 	}
 	a.bytes = maxArchiveBytes

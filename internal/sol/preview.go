@@ -15,14 +15,16 @@ import (
 )
 
 const (
-	maxArchiveBytes  = 16 << 20
-	maxItems         = 256
-	HistoryThreshold = 2 << 10
-	PreviewThreshold = 6 << 10
-	PreviewLimit     = 8 << 10
-	ArchiveLimit     = 4 << 20
-	pageSize         = 4096
-	Direct           = "devflow_obs"
+	maxArchiveBytes      = 16 << 20
+	maxItems             = 256
+	HistoryThreshold     = 2 << 10
+	PreviewThreshold     = 6 << 10
+	PreviewLimit         = 8 << 10
+	ReadPreviewThreshold = 10 << 10
+	ArchiveLimit         = 4 << 20
+	RecallPageSize       = 16 << 10
+	searchPageSize       = 4 << 10
+	Direct               = "devflow_obs"
 )
 
 var (
@@ -151,12 +153,14 @@ type Archive struct {
 	models   map[modelKey]cachePolicy
 }
 
-func EligibleSize(n int, architect bool) bool {
-	threshold := PreviewThreshold
-	if architect {
-		threshold = PreviewLimit
+func previewThreshold(tool string, architect bool) int {
+	if tool == "read" {
+		return ReadPreviewThreshold
 	}
-	return n > threshold && n <= ArchiveLimit
+	if architect {
+		return PreviewLimit
+	}
+	return PreviewThreshold
 }
 
 func (a *Archive) Reset() {
@@ -164,7 +168,7 @@ func (a *Archive) Reset() {
 }
 
 func (a *Archive) Store(tool, text string, architect bool) (preview string, item Item, usage PreviewUsage, ok bool) {
-	if !PreviewTool(tool) || !EligibleSize(len(text), architect) || !utf8.ValidString(text) {
+	if !PreviewTool(tool) || len(text) <= previewThreshold(tool, architect) || len(text) > ArchiveLimit || !utf8.ValidString(text) {
 		return "", Item{}, PreviewUsage{}, false
 	}
 	a.mu.Lock()
@@ -280,7 +284,7 @@ func (a *Archive) Lookup(q Query) (any, error) {
 				return nil, errors.New("需要有效的 UTF-8 字节偏移")
 			}
 			if q.Action == "recall" {
-				end := boundary(s, min(q.Offset+pageSize, len(s)))
+				end := boundary(s, min(q.Offset+RecallPageSize, len(s)))
 				return map[string]any{"text": s[q.Offset:end], "offset": q.Offset, "nextOffset": end, "eof": end == len(s)}, nil
 			}
 			if q.Query == "" || len(q.Query) > 256 || strings.ContainsAny(q.Query, "\r\n") {
@@ -309,7 +313,7 @@ func search(s, needle string, start int) map[string]any {
 		row := map[string]any{"line": line, "offset": hit, "text": excerpt(s, hit)}
 		data, _ := json.Marshal(row)
 		used += len(data) + 1
-		if used > pageSize-128 {
+		if used > searchPageSize-128 {
 			break
 		}
 		hits = append(hits, row)
