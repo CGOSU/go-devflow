@@ -198,6 +198,56 @@ func TestCompletedReadsRebuildCost(t *testing.T) {
 	}
 }
 
+func TestProviderSwitchAfterLongPause(t *testing.T) {
+	const start = 1000
+	const threshold = start + longCacheTTL + ttlMargin
+	text := strings.Repeat("x", 4000)
+	history := []any{message{"role": "custom", "customType": "devflow.task", "content": "[DevFlow 任务派发 · T1 · 角色 开发测试]"}}
+	history = append(history, exchange("read", "read", text, nil)...)
+	history = append(history, exchange("gap", "bash", strings.Repeat("g", 10000), nil)...)
+	history = append(history, exchange("done", "task_workflow", "当前任务已完成。", message{"action": "complete", "taskId": "T1", "completionSummary": "已完成"})...)
+	history = append(history, message{"role": "assistant", "provider": "old", "model": "m", "stopReason": "stop", "timestamp": start, "usage": message{"cacheRead": 20000}})
+
+	for _, tc := range []struct {
+		name, provider string
+		ts             int
+		want           int
+	}{
+		{"long pause alone", "old", threshold + 1, 0},
+		{"unknown destination", "", threshold + 1, 0},
+		{"short pause", "new", threshold, 0},
+		{"missing timestamp", "new", 0, 0},
+		{"cold switch", "new", threshold + 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var a Archive
+			branch := append(history, message{"role": "user", "timestamp": tc.ts, "content": "继续"})
+			project := func() Projection {
+				messages := make([]any, len(branch))
+				for i, m := range branch {
+					messages[i] = maps.Clone(m.(message))
+				}
+				return a.ProjectForProvider(messages, tc.provider)
+			}
+			p := project()
+			if p.Reads != tc.want || p.RebuildTokens != 0 || len(a.items) != tc.want || (p.NewSavedTokens > 0) != (tc.want > 0) {
+				t.Fatalf("unexpected first projection: %+v", p)
+			}
+			if again := project(); again != p {
+				t.Fatal("retry changed projection")
+			}
+			branch = append(branch, message{"role": "assistant", "stopReason": "error", "timestamp": threshold + 20})
+			if retry := project(); retry != p {
+				t.Fatalf("failure without usage changed the pending switch: %+v", retry)
+			}
+			branch = append(branch, message{"role": "assistant", "provider": tc.provider, "model": "m", "stopReason": "stop", "timestamp": threshold + 100, "usage": message{"cacheRead": 0, "input": 25000}})
+			if after := projectCopy(&a, branch); after.Reads != tc.want || after.NewSavedTokens != 0 || after.SavedBytes != p.SavedBytes {
+				t.Fatalf("following request changed the warmed prefix: %+v", after)
+			}
+		})
+	}
+}
+
 func TestProjectReadScope(t *testing.T) {
 	var a Archive
 	text := strings.Repeat("an observation\n", 200)

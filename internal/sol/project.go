@@ -161,6 +161,12 @@ func (c *cachePlan) considerRead(a *Archive, mode historyMode, o observation) {
 // schedule after a retry or reload. Only completed assistant replies age a
 // result, so calling this hook twice without a reply cannot advance it.
 func (a *Archive) Project(messages []any) Projection {
+	return a.ProjectForProvider(messages, "")
+}
+
+// ProjectForProvider uses the destination known before sending this request.
+// Replay each earlier request with its own destination, before reading its usage.
+func (a *Archive) ProjectForProvider(messages []any, nextProvider string) Projection {
 	var stats Projection
 	var plan cachePlan
 	var mode historyMode
@@ -179,14 +185,18 @@ func (a *Archive) Project(messages []any) Projection {
 			// Reproduce a sent projection before observing that reply's usage.
 			stop, _ := m["stopReason"].(string)
 			paid := SuccessfulRequest(stop)
+			provider, _ := m["provider"].(string)
 			if paid {
+				plan.nextProvider = provider
 				plan.apply(a, &stats)
 			}
-			plan.observe(m)
-			provider, _ := m["provider"].(string)
 			model, _ := m["model"].(string)
 			key := modelKey{provider, model}
 			budget := models[key].budget(m)
+			// An unsuccessful attempt with no usage cannot warm the cache.
+			if paid || budget.prompt > 0 {
+				plan.observe(m)
+			}
 			if budget.prompt > 0 {
 				// PiG counts nonzero usage even on an interrupted request.
 				plan.previousPrompt = budget.prompt
@@ -272,6 +282,7 @@ func (a *Archive) Project(messages []any) Projection {
 		}
 	}
 	before := stats.SavedBytes
+	plan.nextProvider = nextProvider
 	rebuild := plan.apply(a, &stats)
 	if stats.SavedBytes > before {
 		stats.NewSavedTokens = (stats.SavedBytes - before) / 4

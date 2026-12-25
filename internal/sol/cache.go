@@ -39,6 +39,7 @@ const (
 type cacheBudget struct {
 	prompt       int // reported input, including cache reads and writes
 	reportsCache bool
+	zeroRead     bool    // explicit zero, not a missing usage field
 	rebuild      float64 // extra cost of rebuilding one cached byte, in cache-read units
 	used         float64 // latest observed prompt+output tokens (0 when absent)
 	window       int     // model context window (0 when unknown)
@@ -75,18 +76,23 @@ func (a *Archive) policies() map[modelKey]cachePolicy {
 }
 
 func numeric(v any) float64 {
+	n, _ := parseNumber(v)
+	return n
+}
+
+func parseNumber(v any) (float64, bool) {
 	switch x := v.(type) {
 	case float64:
-		return x
+		return x, true
 	case int:
-		return float64(x)
+		return float64(x), true
 	case int64:
-		return float64(x)
+		return float64(x), true
 	case json.Number:
-		f, _ := x.Float64()
-		return f
+		f, err := x.Float64()
+		return f, err == nil
 	}
-	return 0
+	return 0, false
 }
 
 func finite(x float64) bool {
@@ -95,7 +101,8 @@ func finite(x float64) bool {
 
 func (p cachePolicy) budget(reply map[string]any) cacheBudget {
 	u, _ := reply["usage"].(map[string]any)
-	in, read, written := numeric(u["input"]), numeric(u["cacheRead"]), numeric(u["cacheWrite"])
+	in, written := numeric(u["input"]), numeric(u["cacheWrite"])
+	read, hasRead := parseNumber(u["cacheRead"])
 	cost, _ := u["cost"].(map[string]any)
 	ratio, write := p.ratio, p.write
 	// Use the rates actually recorded for this request when available.
@@ -120,6 +127,7 @@ func (p cachePolicy) budget(reply map[string]any) cacheBudget {
 	b := cacheBudget{
 		prompt:       int(in + read + written),
 		reportsCache: read+written > 0,
+		zeroRead:     hasRead && read == 0,
 		rebuild:      unit - 1,
 		used:         max(numeric(u["totalTokens"]), in+read+written+numeric(u["output"])),
 		window:       p.window,
@@ -182,6 +190,8 @@ type cachePlan struct {
 	scope                   readScope
 	flow                    workflowHorizon
 	model                   modelKey
+	nextProvider            string
+	lastCold                int // prompt offset of the last full miss on a warm model
 	boundaries              []promptBoundary
 	previousPrompt          int
 	reportedCache           bool
@@ -191,9 +201,8 @@ type cachePlan struct {
 	firstUsed               float64
 	firstSeen               int
 	waiting                 bool
-	// Message timestamps (ms). touched is the latest assistant reply, last
-	// the latest message of any kind. Both come from history, so a replay
-	// reaches the same decision as the original request.
+	// Message timestamps (ms). touched is the latest successful or metered
+	// reply, last the latest observed message. Use history for stable retries.
 	touched, last float64
 }
 
@@ -202,6 +211,9 @@ func (c *cachePlan) recordPrompt(pos, saved int, key modelKey, budget cacheBudge
 	// that prefix while we have prompt measurements for the same model.
 	if key == c.model && c.budget.reportsCache && budget.prompt > 0 {
 		budget.reportsCache = true
+		if budget.zeroRead {
+			c.lastCold = pos
+		}
 	}
 	c.cachedEnd, c.budget = pos, budget
 	if c.firstUsed == 0 && budget.used > 0 {
@@ -209,6 +221,7 @@ func (c *cachePlan) recordPrompt(pos, saved int, key modelKey, budget cacheBudge
 	}
 	if key != c.model {
 		c.model, c.boundaries = key, c.boundaries[:0]
+		c.lastCold = 0
 	}
 	if budget.prompt > 0 {
 		c.boundaries = append(c.boundaries, promptBoundary{pos, c.seen, budget.prompt, saved})
@@ -226,6 +239,9 @@ func (c *cachePlan) rebuildBytes(offset, saved int) (base, guarded int) {
 	prefix := c.unchangedPrefix(offset)
 	if len(prefix) == 0 || !c.budget.reportsCache || c.budget.prompt <= 0 {
 		suffix := max(0, c.cachedEnd-offset-saved)
+		if offset < c.lastCold && c.budget.reportsCache {
+			return suffix, max(suffix, c.budget.prompt*4-saved)
+		}
 		return suffix, suffix
 	}
 	anchor := prefix[len(prefix)-1]
@@ -243,8 +259,14 @@ func (c *cachePlan) rebuildBytes(offset, saved int) (base, guarded int) {
 	// conservative planning horizons, independent of provider TTLs.
 	const recent = 16
 	depth := min(recent, max(0, last.seen-anchor.seen-recent))
-	reserve := anchor.tokens * 4 * depth / recent
 	remaining := max(0, last.tokens*4-saved)
+	// A hit on a rebuilt prompt says nothing about earlier checkpoints.
+	// For a fully at-risk prefix, price the remaining prompt directly:
+	// the density adjustment above is specific to the suffix.
+	if anchor.offset < c.lastCold || depth == recent {
+		return base, max(base, remaining)
+	}
+	reserve := anchor.tokens * 4 * depth / recent
 	return base, max(base, min(remaining, base+reserve))
 }
 
@@ -275,6 +297,13 @@ func (c *cachePlan) horizon() float64 {
 // local message, which underestimates the provider-side idle time.
 func (c *cachePlan) expired() bool {
 	return c.budget.ttl > 0 && c.touched > 0 && c.last-c.touched > c.budget.ttl+ttlMargin
+}
+
+// A long pause plus a provider change makes reusing the old prefix
+// unlikely. Fold ready cuts into this request before the new cache warms.
+func (c *cachePlan) coldSwitch() bool {
+	return c.model.provider != "" && c.nextProvider != "" && c.model.provider != c.nextProvider &&
+		c.touched > 0 && c.last-c.touched > longCacheTTL+ttlMargin
 }
 
 func (c *cachePlan) observe(m map[string]any) {
@@ -329,7 +358,7 @@ func (c *cachePlan) bestSuffix() (int, int) {
 		}
 	}
 	unit := c.budget.rebuild
-	expired := c.expired()
+	rebuilding := c.expired() || c.coldSwitch()
 	best, costBytes := len(c.pending), 0
 	benefit, bestReadGain := 0.0, 0.0
 	saved, reads, bestReads := 0, 0, 0
@@ -343,7 +372,7 @@ func (c *cachePlan) bestSuffix() (int, int) {
 			reads++
 		}
 		var base, guarded int
-		if !expired {
+		if !rebuilding {
 			base, guarded = c.rebuildBytes(cut.o.offset, saved)
 		}
 		// Reject plans that cannot cover the reserve. Rank survivors by normal

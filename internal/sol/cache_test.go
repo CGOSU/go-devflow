@@ -254,6 +254,52 @@ func TestColdRequestKeepsSameModelBoundary(t *testing.T) {
 	}
 }
 
+func TestRebuildAcrossFullMiss(t *testing.T) {
+	key := modelKey{"p", "model"}
+	for _, tc := range []struct {
+		name  string
+		usage message
+		want  int
+	}{
+		{"cold input", message{"input": 11000, "cacheRead": 0}, 42000},
+		{"cold write", message{"input": 3, "cacheRead": 0, "cacheWrite": 10997}, 42000},
+		{"partial hit", message{"input": 1000, "cacheRead": 10000}, 2000},
+		{"missing cache read", message{"input": 11000}, 2000},
+		{"invalid cache read", message{"input": 11000, "cacheRead": "unknown"}, 2000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c cachePlan
+			c.recordPrompt(100, 0, key, cacheBudget{prompt: 10000, reportsCache: true})
+			c.recordPrompt(4100, 0, key, cachePolicy{}.budget(message{"usage": tc.usage}))
+			if base, guarded := c.rebuildBytes(200, 2000); base != 2000 || guarded != tc.want {
+				t.Fatalf("before miss: base=%d guarded=%d want=%d", base, guarded, tc.want)
+			}
+			if _, guarded := c.rebuildBytes(50, 2050); guarded != max(2000, tc.want-50) {
+				t.Fatalf("unexpected reserve before the first boundary: %d", guarded)
+			}
+			c.recordPrompt(8100, 0, key, cacheBudget{prompt: 12000, reportsCache: true})
+			if _, guarded := c.rebuildBytes(200, 2000); guarded != tc.want+4000 {
+				t.Fatal("a later hit should not restore an older boundary")
+			}
+			if _, guarded := c.rebuildBytes(4200, 2000); guarded != 2000 {
+				t.Fatal("the rebuilt boundary itself should be reusable")
+			}
+		})
+	}
+}
+
+func TestDeepReserveCoversDensePrompt(t *testing.T) {
+	// The suffix is denser than 4 B/token. Pricing only the shortened
+	// suffix plus the original anchor would understate a full miss.
+	c := cachePlan{
+		budget:     cacheBudget{prompt: 20000, reportsCache: true},
+		boundaries: []promptBoundary{{seen: 2, tokens: 10000}, {seen: 34, tokens: 20000, offset: 20000}},
+	}
+	if base, guarded := c.rebuildBytes(100, 12000); base != 16000 || guarded != 68000 {
+		t.Fatalf("base=%d guarded=%d", base, guarded)
+	}
+}
+
 func TestStandaloneHistoryPayback(t *testing.T) {
 	c := cachePlan{
 		seen: 64, cachedEnd: 3000,

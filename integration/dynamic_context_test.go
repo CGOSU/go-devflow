@@ -141,6 +141,42 @@ func testReadHistory(t *testing.T, lines int, previewed bool) {
 	resumed.promptAndWaitRuns("recall", "再次核对日志", 1)
 }
 
+// A session resumed on another provider can fold a pending read into the
+// first request. Waiting for its reply would invalidate the fresh prefix.
+func TestColdProviderResume(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "paused.jsonl")
+	original := strings.Repeat("read evidence\n", 300)
+	gap := strings.Repeat("more context ", 800)
+	log := fmt.Sprintf(`{"type":"session","version":3,"id":"paused","timestamp":"2026-01-01T00:00:00Z","cwd":%q}
+{"type":"message","id":"aaaa0001","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"检查日志","timestamp":1767225601000}}
+{"type":"message","id":"aaaa0002","parentId":"aaaa0001","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","provider":"prior","model":"local","stopReason":"toolUse","content":[{"type":"toolCall","id":"file","name":"read","arguments":{"path":"log"}}],"timestamp":1767225602000}}
+{"type":"message","id":"aaaa0003","parentId":"aaaa0002","timestamp":"2026-01-01T00:00:03Z","message":{"role":"toolResult","toolCallId":"file","toolName":"read","isError":false,"content":[{"type":"text","text":%q}],"timestamp":1767225603000}}
+{"type":"message","id":"aaaa0004","parentId":"aaaa0003","timestamp":"2026-01-01T00:00:04Z","message":{"role":"assistant","provider":"prior","model":"local","stopReason":"stop","content":[{"type":"text","text":%q}],"timestamp":1767225604000}}
+{"type":"message","id":"aaaa0005","parentId":"aaaa0004","timestamp":"2026-01-01T00:00:05Z","message":{"role":"user","content":"继续","timestamp":1767225605000}}
+{"type":"message","id":"aaaa0006","parentId":"aaaa0005","timestamp":"2026-01-01T00:00:06Z","message":{"role":"assistant","provider":"prior","model":"local","stopReason":"stop","content":[{"type":"text","text":"完成"}],"usage":{"input":50,"cacheRead":5000},"timestamp":1767225606000}}
+`, dir, original, gap)
+	if err := os.WriteFile(path, []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var first mockReq
+	srv := startMockLLM(t, func(step int, req mockReq) sseReply {
+		checkModelContext(t, req)
+		if step == 1 {
+			if !archivedID.MatchString(receipt(req, "file")) {
+				t.Error("expected the pending read to be shortened on the first request")
+			}
+			first = req
+			return tc("role", "switch_role", `{"role":"developer-test"}`)
+		}
+		checkCachePrefix(t, first, req)
+		return sseReply{Text: "完成"}
+	})
+	h := startHost(t, dir, srv.URL, hostOptions{persistSession: true})
+	h.runCommand(map[string]string{"id": "resume", "type": "switch_session", "sessionPath": path}, "")
+	h.promptAndWaitRuns("continue", "再次检查", 1)
+}
+
 // Each scenario projects one receipt across consecutive requests in one run.
 type projectionCheck struct {
 	priorRuns, l2Bytes, l3Bytes int

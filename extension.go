@@ -181,10 +181,12 @@ func (c *controller) registerEvents(e *sdk.Extension) {
 	e.OnEvent("context", func(ctx sdk.Context, ev map[string]any) (any, error) {
 		var stats sol.Projection
 		if messages, ok := ev["messages"].([]any); ok && c.observationEnabled(ctx) {
+			var provider string
 			if model, err := ctx.GetModelInfo(); err == nil && model != nil {
+				provider = model.Provider
 				c.obs.RememberModel(model.Provider, model.ID, model.ContextWindow, model.InputCostPer1M, model.CacheReadCostPer1M, model.CacheWriteCostPer1M)
 			}
-			stats = c.obs.Project(messages)
+			stats = c.obs.ProjectForProvider(messages, provider)
 		}
 		c.savings.setProjection(stats)
 		// PiG's SDK sends in-place edits back without merging system messages.
